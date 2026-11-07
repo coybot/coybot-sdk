@@ -3,6 +3,7 @@
 #include "coybot_avoidance/local_planner.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <istream>
 #include <ostream>
@@ -154,6 +155,17 @@ int VoxelMap::query(const Eigen::Vector3d &p) const
     return 1;
   const size_t a = at(id);
   return occupied(a) ? 1 : (grow_[a] > 0 ? 2 : 0);
+}
+
+int VoxelMap::crowd(const Eigen::Vector3d &p) const
+{
+  if (!p.allFinite())
+    return 65535;
+  const Eigen::Vector3i id = idx(p);
+  if (!in(id))
+    return 65535;
+  const size_t a = at(id);
+  return occupied(a) ? 65535 : int(grow_[a]);
 }
 
 void VoxelMap::surface(const Eigen::Vector3d &lo, const Eigen::Vector3d &hi, std::vector<Eigen::Vector3d> &pts) const
@@ -463,21 +475,7 @@ StepResult LocalPlanner::step(double now, const State &odom)
   const double s = blockedAhead(cur_, now);
   if (s < d_stop && !braking_)
   {
-    Reference b;
-    b.t0 = ts;
-    b.dt = 0.01;
-    const double vn = v.norm();
-    const Eigen::Vector3d dir = vn > 1e-6 ? Eigen::Vector3d(v / vn) : Eigen::Vector3d::Zero();
-    const double T = vn / P_.brake_acc + 0.5;
-    for (double t = 0; t <= T + 1e-9; t += b.dt)
-    {
-      const double tb = std::min(t, vn / P_.brake_acc);
-      b.p.push_back(p + dir * (vn * tb - 0.5 * P_.brake_acc * tb * tb));
-      b.v.push_back(dir * std::max(0.0, vn - P_.brake_acc * t));
-      b.a.push_back(t < vn / P_.brake_acc ? Eigen::Vector3d(-P_.brake_acc * dir) : Eigen::Vector3d::Zero());
-    }
-    if (b.p.size() < 2)
-      b.p.push_back(p), b.v.push_back(Eigen::Vector3d::Zero()), b.a.push_back(Eigen::Vector3d::Zero());
+    Reference b = stopReference(p, v, ts);
     cur_ = b;
     braking_ = true;
     res.outcome = Outcome::Brake;
@@ -485,6 +483,105 @@ StepResult LocalPlanner::step(double now, const State &odom)
   }
   res.outcome = Outcome::Keep;
   return res;
+}
+
+Reference LocalPlanner::stopReference(const Eigen::Vector3d &p, const Eigen::Vector3d &v, double ts) const
+{
+  const double vn = v.norm(), A = P_.brake_acc;
+  const Eigen::Vector3d dir = vn > 1e-6 ? Eigen::Vector3d(v / vn) : Eigen::Vector3d::Zero();
+  Reference b;
+  b.t0 = ts;
+  b.dt = 0.01;
+  const double T = vn / A + 0.5;
+  for (double t = 0; t <= T + 1e-9; t += b.dt)
+  {
+    const double tb = std::min(t, vn / A);
+    b.p.push_back(p + dir * (vn * tb - 0.5 * A * tb * tb));
+    b.v.push_back(dir * std::max(0.0, vn - A * t));
+    b.a.push_back(t < vn / A ? Eigen::Vector3d(-A * dir) : Eigen::Vector3d::Zero());
+  }
+  if (b.p.size() < 2)
+    b.p.push_back(p), b.v.push_back(Eigen::Vector3d::Zero()), b.a.push_back(Eigen::Vector3d::Zero());
+  const Eigen::Vector3d vh(v.x(), v.y(), 0.0);
+  const double sh = vh.norm();
+  if (!P_.brake_choose || sh < 0.5)
+    return b;
+
+  // Other stops: positions every dt; velocity and acceleration by differences (at rest at the end).
+  const auto finish = [&](std::vector<Eigen::Vector3d> &&pts) {
+    Reference r;
+    r.t0 = ts, r.dt = b.dt, r.p = std::move(pts);
+    const size_t n = r.p.size();
+    r.v.assign(n, Eigen::Vector3d::Zero()), r.a.assign(n, Eigen::Vector3d::Zero());
+    for (size_t i = 1; i + 1 < n; i++)
+      r.v[i] = (r.p[i + 1] - r.p[i - 1]) / (2 * r.dt);
+    r.v[0] = v;
+    for (size_t i = 1; i + 1 < n; i++)
+      r.a[i] = (r.v[i + 1] - r.v[i - 1]) / (2 * r.dt);
+    r.a[0] = r.a.size() > 1 ? r.a[1] : Eigen::Vector3d::Zero();
+    return r;
+  };
+  std::vector<Reference> cand;
+  // along the reference being kept, when it heads where the drone does and is long enough to stop on
+  if (cur_.ok() && vn > 1e-6)
+  {
+    std::vector<Eigen::Vector3d> q;
+    std::vector<double> L;
+    Eigen::Vector3d pp, vv, aa;
+    for (double t = ts; t <= cur_.t0 + cur_.duration() + 1e-9; t += b.dt)
+    {
+      cur_.eval(t, pp, vv, aa);
+      L.push_back(q.empty() ? 0.0 : L.back() + (pp - q.back()).norm());
+      q.push_back(pp);
+    }
+    const double D = vn * vn / (2 * A);
+    if (q.size() > 2 && L.back() > D && (q.front() - p).norm() < 0.05 &&
+        (q[2] - q[0]).normalized().dot(dir) > 0.9)
+    {
+      std::vector<Eigen::Vector3d> pts;
+      size_t k = 0;
+      for (double t = 0; t <= T + 1e-9; t += b.dt)
+      {
+        const double tb = std::min(t, vn / A), s = vn * tb - 0.5 * A * tb * tb;
+        while (k + 1 < L.size() && L[k + 1] < s)
+          k++;
+        const double w = k + 1 < L.size() && L[k + 1] > L[k] ? (s - L[k]) / (L[k + 1] - L[k]) : 0.0;
+        pts.push_back(k + 1 < L.size() ? Eigen::Vector3d(q[k] + w * (q[k + 1] - q[k])) : q.back());
+      }
+      cand.push_back(finish(std::move(pts)));
+    }
+  }
+  cand.push_back(b);
+  // arcs: tangential deceleration A cos(phi), curvature giving A sin(phi) sideways at the start (less as it slows)
+  const Eigen::Vector3d u = vh / sh, nrm(-u.y(), u.x(), 0.0);
+  for (double deg : {35.0, -35.0, 60.0, -60.0})
+  {
+    const double ph = deg * M_PI / 180.0, at = A * std::cos(ph), kap = A * std::sin(ph) / (sh * sh);
+    const double Ts = sh / at;
+    std::vector<Eigen::Vector3d> pts;
+    for (double t = 0; t <= Ts + 0.5 + 1e-9; t += b.dt)
+    {
+      const double tb = std::min(t, Ts), s = sh * tb - 0.5 * at * tb * tb;
+      pts.push_back(p + u * (std::sin(kap * s) / kap) + nrm * ((1.0 - std::cos(kap * s)) / kap));
+    }
+    cand.push_back(finish(std::move(pts)));
+  }
+  // the one meeting the map least: fewest samples in occupied voxels, then in the keep-out, then the least crowded
+  const int step = std::max(1, int(std::round(P_.check_dt_s / b.dt)));
+  long best[3] = {LONG_MAX, LONG_MAX, LONG_MAX};
+  size_t bi = 0;
+  for (size_t c = 0; c < cand.size(); c++)
+  {
+    long sc[3] = {0, 0, 0};
+    for (size_t i = 0; i < cand[c].p.size(); i += step)
+    {
+      const int qv = map_.query(cand[c].p[i]);
+      sc[0] += qv == 1, sc[1] += qv == 2, sc[2] += std::min(map_.crowd(cand[c].p[i]), 4000);
+    }
+    if (std::lexicographical_compare(sc, sc + 3, best, best + 3))
+      std::copy(sc, sc + 3, best), bi = c;
+  }
+  return cand[bi];
 }
 
 bool LocalPlanner::roomy(const Eigen::Vector3d &q) const

@@ -82,6 +82,10 @@ struct Params
   double brake_acc = 3.0;         // m/s^2
   double brake_latency_s = 0.3;
   double brake_margin_m = 0.5;
+  // Stopping: a straight stop along the velocity can run into the trunk a curving reference was going round. With
+  // brake_choose, the stop is also tried along the kept reference and on arcs veering +-35 and +-60 deg (total
+  // acceleration still brake_acc), and the one meeting the map least is flown.
+  bool brake_choose = false;
   // GCOPTER vehicle model and weights (x500-class, 2.0 kg, no drag)
   double max_tilt_rad = 0.40;
   double max_acc_ratio = 0.0;    // reject plans whose horizontal acceleration exceeds this x g tan(max_tilt) (0 = off)
@@ -123,6 +127,8 @@ public:
   void frameRay(const Eigen::Vector3d &from, const Eigen::Vector3d &to);
   // 0 = free (sfc_gen::planPath's convention); outside the map counts as blocked.
   int query(const Eigen::Vector3d &p) const;
+  // Occupied voxels within inflate_m of p (a proximity measure); 65535 when p is occupied or outside the map.
+  int crowd(const Eigen::Vector3d &p) const;
   // Boundary voxels of the grown region inside a box (the points FIRI keeps corridors away from), every other z.
   void surface(const Eigen::Vector3d &lo, const Eigen::Vector3d &hi, std::vector<Eigen::Vector3d> &pts) const;
   const Eigen::Vector3d &origin() const { return o_; }
@@ -234,6 +240,8 @@ public:
   StepResult step(double now, const State &odom);
   // The reference to follow (valid after a Plan or Brake outcome).
   const Reference &reference() const { return cur_; }
+  // The stop flown when the way ahead is blocked and no plan passes, from p at velocity v, timed from ts.
+  Reference stopReference(const Eigen::Vector3d &p, const Eigen::Vector3d &v, double ts) const;
   const VoxelMap &map() const { return map_; }
   // Snapshot of the planning problem at time now (map, goal, reference, odometry) and its replay: plan once from
   // the snapshot's start state without changing anything, filling dbg.

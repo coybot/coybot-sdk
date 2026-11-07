@@ -459,6 +459,45 @@ TEST(LocalPlanner, GetsOutOfADeadEnd)
 
 // Diagnosis benchmark, skipped unless CAV_BENCH is set: dense forests (3.5 m spacing), seeds 1-10 at 4 and 8 m/s,
 // Prints arrivals and, for stalls, the planner's last outcome.
+// A trunk straight ahead inside the stopping distance (2.5 m at 4 m/s; a straight stop takes 2.7 m): the straight
+// stop runs into it. With brake_choose the stop veers: it cannot clear the 0.8 m keep-out at 3 m/s^2, but it stays
+// out of the trunk and spends less of the stop inside the keep-out.
+TEST(LocalPlanner, StopVeersRoundATrunkAhead)
+{
+  int straight_bad = 0;
+  for (int choose = 0; choose < 2; choose++)
+  {
+    Params P;
+    P.brake_choose = choose;
+    LocalPlanner pl(P);
+    pl.setGoal(Vector3d(30, 0, 2.5), Vector3d(0, 0, 2.5));
+    for (double z = 1.0; z <= 4.0; z += 0.05)
+      for (double th = 0; th < 2 * M_PI; th += 0.1)
+        for (int k = 0; k < 2; k++)
+          pl.insertPoint(Vector3d(2.5 + 0.2 * std::cos(th), 0.2 * std::sin(th), z));
+    const Reference r = pl.stopReference(Vector3d(0, 0, 2.5), Vector3d(4, 0, 0), 0.0);
+    int occ = 0, keep = 0;
+    for (const auto &q : r.p)
+      occ += pl.map().query(q) == 1, keep += pl.map().query(q) == 2;
+    ASSERT_GT(r.p.size(), 10u);
+    EXPECT_LT(r.v.back().norm(), 0.05) << "ends at rest";
+    for (size_t i = 0; i < r.a.size(); i++)
+      EXPECT_LT(r.a[i].head<2>().norm(), 1.1 * P.brake_acc) << "sample " << i;
+    if (choose)
+    {
+      EXPECT_EQ(occ, 0) << "veering stop runs into the trunk";
+      EXPECT_LT(occ + keep, straight_bad) << "veering stop no better than straight";
+    }
+    else
+    {
+      EXPECT_GT(occ, 0) << "straight stop expected to run into the trunk";
+      straight_bad = occ + keep;
+    }
+    std::printf("STOP choose %d: %d samples in the trunk, %d in the keep-out, ends at [%.2f %.2f] m\n", choose, occ,
+                keep, r.p.back().x(), r.p.back().y());
+  }
+}
+
 TEST(Bench, DenseForests)
 {
   if (!std::getenv("CAV_BENCH"))
@@ -499,6 +538,7 @@ TEST(Bench, DenseForests)
           if (k == "max_tilt_rad") P.max_tilt_rad = x;
           else if (k == "max_acc_ratio") P.max_acc_ratio = x;
           else if (k == "slow_vel_mps") P.slow_vel_mps = x;
+          else if (k == "brake_choose") P.brake_choose = x != 0.0;
           else if (k == "inflate_m") P.inflate_m = x;
           else if (k == "replan_track_m") P.replan_track_m = x;
           else if (k == "replan_track_mps") P.replan_track_mps = x;

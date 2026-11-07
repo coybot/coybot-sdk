@@ -39,7 +39,7 @@ avoidance_planner:
     brake_acc: 3.0            # m/s^2
     brake_latency_s: 0.3
     brake_margin_m: 0.5
-    max_tilt_rad: 0.40
+    max_tilt_rad: 0.30        # rad; flown since round T2 (0.40 asked for more than the drones could follow)
     max_bodyrate: 2.1         # rad/s
     mass_kg: 2.0
     thrust_min_n: 5.0

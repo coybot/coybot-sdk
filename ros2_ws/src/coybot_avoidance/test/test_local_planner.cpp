@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -59,6 +60,105 @@ void sense(LocalPlanner &pl, const std::vector<Trunk> &trunks, const Vector3d &p
   }
 }
 
+// A passive stereo camera, as the bench's depth_noise.py (OAK-D Lite: HFOV 1.274 rad, f 432.5 px at 640 x 480,
+// baseline 0.075 m): a depth image of the trunks and the ground rendered at a quarter of the resolution (160 x 120,
+// the pixels skip_pixel 4 would use), then per pixel: disparity f B / z plus N(0, sigma_d) with sigma_d 0.32 px,
+// rounded to 1/8 px; invalid (0) next to a depth jump of more than 10 % (1 px here, 4 px at full resolution), in the
+// left band without stereo overlap, beyond 19 m or nearer than f B / 95. Camera level, facing the heading.
+struct Stereo
+{
+  double sigma_d = 0.32, fb = 432.5 * 0.075, hfov = 1.274, max_m = 19.0;
+  int W = 160, H = 120, scale = 4;
+  std::mt19937 rng{1};
+};
+Stereo *g_stereo = nullptr;   // set by Bench.DenseForests (CAV_STEREO): fly() senses through it instead of sense()
+
+void senseStereo(LocalPlanner &pl, const std::vector<Trunk> &trunks, const Vector3d &p, double heading, Stereo &S)
+{
+  const double f = (S.W / 2.0) / std::tan(S.hfov / 2.0);
+  const double ch = std::cos(heading), sh = std::sin(heading);
+  Eigen::Matrix3d R0, Rz;
+  R0 << 0, 0, 1, -1, 0, 0, 0, -1, 0;   // optical (x right, y down, z forward) -> body (x forward, y left, z up)
+  Rz << ch, -sh, 0, sh, ch, 0, 0, 0, 1;
+  const Eigen::Matrix3d R = Rz * R0;
+  std::vector<const Trunk *> near;
+  for (const auto &t : trunks)
+  {
+    const double dx = t.x - p(0), dy = t.y - p(1), dist = std::hypot(dx, dy);
+    if (dist - t.r > S.max_m + 1.0)
+      continue;
+    double off = std::atan2(dy, dx) - heading;
+    off = std::atan2(std::sin(off), std::cos(off));
+    if (dist > t.r && std::abs(off) > S.hfov / 2 + std::asin(std::min(1.0, t.r / dist)) + 0.05)
+      continue;
+    near.push_back(&t);
+  }
+  std::vector<double> z(size_t(S.W * S.H), INFINITY);
+  for (int r = 0; r < S.H; r++)
+    for (int c = 0; c < S.W; c++)
+    {
+      const Vector3d d = R * Vector3d((c + 0.5 - S.W / 2.0) / f, (r + 0.5 - S.H / 2.0) / f, 1.0);  // z along axis = 1
+      double t_best = d(2) < 0 ? -p(2) / d(2) : INFINITY;   // the ground
+      const double a = d(0) * d(0) + d(1) * d(1);
+      for (const Trunk *k : near)
+      {
+        const double ox = p(0) - k->x, oy = p(1) - k->y;
+        const double b = 2 * (ox * d(0) + oy * d(1)), cc = ox * ox + oy * oy - k->r * k->r;
+        const double disc = b * b - 4 * a * cc;
+        if (disc < 0)
+          continue;
+        const double t = (-b - std::sqrt(disc)) / (2 * a);
+        if (t > 0 && t < t_best)
+          t_best = t;
+      }
+      z[size_t(r * S.W + c)] = t_best;
+    }
+  std::vector<uint8_t> jump(z.size(), 0), bad(z.size(), 0);
+  const auto differ = [](double u, double v) {
+    if (std::isinf(u) != std::isinf(v)) return true;
+    if (std::isinf(u)) return false;
+    return std::abs(u - v) > 0.10 * std::min(u, v);
+  };
+  for (int r = 0; r < S.H; r++)
+    for (int c = 0; c < S.W; c++)
+    {
+      const size_t i = size_t(r * S.W + c);
+      if (c + 1 < S.W && differ(z[i], z[i + 1])) jump[i] = jump[i + 1] = 1;
+      if (r + 1 < S.H && differ(z[i], z[i + S.W])) jump[i] = jump[i + S.W] = 1;
+    }
+  for (int r = 0; r < S.H; r++)
+    for (int c = 0; c < S.W; c++)
+      for (int dr = -1; dr <= 1; dr++)
+        for (int dc = -1; dc <= 1; dc++)
+        {
+          const int rr = r + dr, cc = c + dc;
+          if (rr >= 0 && rr < S.H && cc >= 0 && cc < S.W && jump[size_t(rr * S.W + cc)])
+            bad[size_t(r * S.W + c)] = 1;
+        }
+  std::normal_distribution<double> n(0.0, S.sigma_d);
+  std::vector<float> img(z.size(), 0.0f);
+  for (int r = 0; r < S.H; r++)
+    for (int c = 0; c < S.W; c++)
+    {
+      const size_t i = size_t(r * S.W + c);
+      if (std::isinf(z[i]) || bad[i])
+        continue;
+      double disp = std::round((S.fb / z[i] + n(S.rng)) * 8.0) / 8.0;
+      if (disp < 1.0 / 8 || disp > 95.0 || c * S.scale < disp)
+        continue;
+      const double zo = S.fb / disp;
+      if (zo <= S.max_m)
+        img[i] = float(zo);
+    }
+  coybot_avoidance::DepthView dv;
+  dv.width = S.W, dv.height = S.H, dv.step = sizeof(float) * S.W, dv.float32 = true;
+  dv.fx = dv.fy = f, dv.cx = S.W / 2.0 - 0.5, dv.cy = S.H / 2.0 - 0.5;
+  dv.R_world_cam = R;
+  dv.t_world_cam = p;
+  dv.data = reinterpret_cast<const uint8_t *>(img.data());
+  pl.insertDepth(dv);
+}
+
 double clearance(const std::vector<Trunk> &trunks, const Vector3d &p)
 {
   double m = INFINITY;
@@ -85,29 +185,71 @@ struct Flight
 {
   bool arrived = false;
   double min_clearance = INFINITY, t_end = 0;
+  double ref_clearance_at_min = INFINITY, dev_at_min = 0, speed_at_min = 0, ref_speed_at_min = 0, t_min = 0;
   int plans = 0, brakes = 0;
   Vector3d end = Vector3d::Zero();
   std::string last;   // the planner's last outcome and reason
 };
 
+// A drone that does not follow the reference exactly, like an autopilot's position loop: acceleration =
+// reference acceleration + kp (position error) + kd (velocity error), horizontal part capped at a_max, acting
+// delay_s late; integrated every 0.01 s. Under-damped on purpose (kp 4, kd 1.6: damping 0.4), so it lags in
+// hard turns and overshoots afterwards, as ArduCopter did on the held-out forests (up to 5.4 m/s at a 4 m/s cap).
+struct Lag
+{
+  double kp = 4.0, kd = 1.6, a_max = 3.5, delay_s = 0.1;
+};
+
 Flight fly(LocalPlanner &pl, const std::vector<Trunk> &trunks, const Vector3d &start, const Vector3d &goal,
-           double t_max)
+           double t_max, const Lag *lag = nullptr)
 {
   Flight f;
   pl.setGoal(goal, start);
   State s;
   s.p = start;
   bool have_ref = false;
+  std::vector<Vector3d> cmd_q;  // delayed acceleration commands
   for (double now = 0.0; now < t_max; now += 0.1)
   {
-    if (have_ref)
+    if (have_ref && !lag)
     {
       Vector3d a;
       pl.reference().eval(now, s.p, s.v, a);
     }
+    else if (have_ref)
+    {
+      const int nd = std::max(0, int(std::round(lag->delay_s / 0.01)));
+      for (int k = 0; k < 10; k++)
+      {
+        const double t = now - 0.1 + 0.01 * (k + 1);
+        Vector3d pr, vr, ar;
+        pl.reference().eval(t, pr, vr, ar);
+        Vector3d c = ar + lag->kp * (pr - s.p) + lag->kd * (vr - s.v);
+        const double ch = c.head<2>().norm();
+        if (ch > lag->a_max)
+          c.head<2>() *= lag->a_max / ch;
+        cmd_q.push_back(c);
+        const Vector3d u = int(cmd_q.size()) > nd ? cmd_q[cmd_q.size() - 1 - nd] : Vector3d::Zero();
+        s.p += s.v * 0.01 + 0.5 * u * 1e-4;
+        s.v += u * 0.01;
+        const double c_now = clearance(trunks, s.p);
+        if (c_now < f.min_clearance)
+        {
+          f.min_clearance = c_now;
+          f.ref_clearance_at_min = clearance(trunks, pr);
+          f.dev_at_min = (pr - s.p).head<2>().norm();
+          f.speed_at_min = s.v.head<2>().norm();
+          f.ref_speed_at_min = vr.head<2>().norm();
+          f.t_min = t;
+        }
+      }
+    }
     const double heading = s.v.head<2>().norm() > 0.3 ? std::atan2(s.v(1), s.v(0))
                                                      : std::atan2(goal(1) - s.p(1), goal(0) - s.p(0));
-    sense(pl, trunks, s.p, heading, pl.params().max_range_m);
+    if (g_stereo)
+      senseStereo(pl, trunks, s.p, heading, *g_stereo);
+    else
+      sense(pl, trunks, s.p, heading, pl.params().max_range_m);
     f.min_clearance = std::min(f.min_clearance, clearance(trunks, s.p));
     const auto r = pl.step(now, s);
     f.last = std::string(to_string(r.outcome)) + ": " + r.detail;
@@ -208,6 +350,37 @@ TEST(LocalPlanner, LocalGoalHasRoomAroundIt)
   }
 }
 
+// A drone that has strayed into a trunk's keep-out (0.7 m from its surface, keep-out 0.8 m) still gets a plan: it
+// starts at the nearest free point, on the side away from the trunk, and stays out of the keep-out from there.
+TEST(LocalPlanner, PlansOutOfTheKeepOut)
+{
+  Params P;
+  LocalPlanner pl(P);
+  const Vector3d start(0, 0, 2.5), goal(20, 0, 2.5);
+  pl.setGoal(goal, start);
+  const std::vector<Trunk> trunk{{3.0, 0.9, 0.2}};
+  State s;
+  s.p = Vector3d(3.0, 0.0, 2.5);  // centre 0.7 m from the surface
+  s.v = Vector3d(1.0, 0.0, 0.0);
+  sense(pl, trunk, Vector3d(0, 0, 2.5), 0.0, P.max_range_m);
+  ASSERT_EQ(pl.map().query(s.p), 2);
+  const auto r = pl.step(0.0, s);
+  ASSERT_EQ(r.outcome, Outcome::Plan) << r.detail;
+  const auto &ref = pl.reference();
+  EXPECT_EQ(pl.map().query(ref.p.front()), 0);
+  EXPECT_LE((ref.p.front() - s.p).head<2>().norm(), P.leave_keepout_m + 0.2);
+  EXPECT_LT(ref.p.front()(1), s.p(1));  // away from the trunk (it is at +y)
+  for (const auto &q : ref.p)
+    EXPECT_EQ(pl.map().query(q), 0);
+  // and without the recovery, no plan
+  Params Q = P;
+  Q.leave_keepout_m = 0.0;
+  LocalPlanner pq(Q);
+  pq.setGoal(goal, start);
+  sense(pq, trunk, Vector3d(0, 0, 2.5), 0.0, Q.max_range_m);
+  EXPECT_NE(pq.step(0.0, s).outcome, Outcome::Plan);
+}
+
 TEST(LocalPlanner, StopsWhenTheWayIsShut)
 {
   // Flying at 4 m/s in the open, a wall wider than the local-goal search appears 3 m ahead of its keep-out edge.
@@ -290,21 +463,107 @@ TEST(Bench, DenseForests)
 {
   if (!std::getenv("CAV_BENCH"))
     GTEST_SKIP();
-  int ok = 0, n = 0;
-  for (unsigned seed = 1; seed <= 10; seed++)
+  // CAV_SPACING (default 3.5 m), CAV_SEEDS (first-last, default 1-10), CAV_LAG (a lagging drone, Lag),
+  // CAV_OLD (the held-out stack's behaviour: no replanning from the drone, no smaller margin, no keep-out recovery)
+  const double spacing = std::getenv("CAV_SPACING") ? std::atof(std::getenv("CAV_SPACING")) : 3.5;
+  unsigned s0 = 1, s1 = 10;
+  if (const char *e = std::getenv("CAV_SEEDS"))
+    std::sscanf(e, "%u-%u", &s0, &s1);
+  Lag lag;
+  if (const char *e = std::getenv("CAV_LAG"))  // "1", or "kp,kd,a_max,delay_s"
+    if (std::strchr(e, ','))
+      std::sscanf(e, "%lf,%lf,%lf,%lf", &lag.kp, &lag.kd, &lag.a_max, &lag.delay_s);
+  const Lag *lp = std::getenv("CAV_LAG") ? &lag : nullptr;
+  const bool old = std::getenv("CAV_OLD") != nullptr;
+  // CAV_STEREO: sense through a stereo camera with the bench's errors (Stereo), every pixel of 160 x 120
+  Stereo stereo;
+  g_stereo = std::getenv("CAV_STEREO") ? &stereo : nullptr;
+  int ok = 0, n = 0, near = 0;
+  for (unsigned seed = s0; seed <= s1; seed++)
     for (double v : {4.0, 8.0})
     {
       Params P;
       P.max_vel = v;
+      if (old)
+        P.replan_track_m = 0.0, P.replan_track_mps = 0.0, P.corridor_margin_mid_m = 0.0, P.leave_keepout_m = 0.0;
+      // CAV_P="name=value,...": max_tilt_rad, max_acc_ratio, inflate_m, max_vel_scale
+      if (const char *e = std::getenv("CAV_P"))
+      {
+        std::string str(e);
+        size_t pos = 0;
+        while (pos < str.size())
+        {
+          const size_t c = str.find(',', pos), q = str.find('=', pos);
+          const std::string k = str.substr(pos, q - pos);
+          const double x = std::atof(str.substr(q + 1, c - q - 1).c_str());
+          if (k == "max_tilt_rad") P.max_tilt_rad = x;
+          else if (k == "max_acc_ratio") P.max_acc_ratio = x;
+          else if (k == "slow_vel_mps") P.slow_vel_mps = x;
+          else if (k == "inflate_m") P.inflate_m = x;
+          else if (k == "replan_track_m") P.replan_track_m = x;
+          else if (k == "replan_track_mps") P.replan_track_mps = x;
+          else if (k == "leave_keepout_m") P.leave_keepout_m = x;
+          else if (k == "clear_stop_sigmas") P.clear_stop_sigmas = x;
+          else ADD_FAILURE() << "CAV_P: unknown " << k;
+          pos = c == std::string::npos ? str.size() : c + 1;
+        }
+      }
+      if (g_stereo)
+        P.skip_pixel = 1, stereo.rng.seed(seed * 2 + unsigned(v));
       LocalPlanner pl(P);
-      const auto f = fly(pl, forest(seed, 3.5), Vector3d(0, 0, 2.5), Vector3d(70, 0, 2.5), 90.0);
+      const auto f = fly(pl, forest(seed, spacing), Vector3d(0, 0, 2.5), Vector3d(70, 0, 2.5), 90.0, lp);
       n++;
       ok += f.arrived;
-      if (!f.arrived)
-        std::printf("BENCH stall: seed %u at %.0f m/s, ended at x %.1f y %.1f; last %s\n", seed, v, f.end(0), f.end(1),
-                    f.last.c_str());
+      near += f.min_clearance < 0.59;
+      std::printf("BENCH seed %u at %.0f m/s: arrived %d, min centre clearance %.2f m, plans %d, brakes %d%s%s\n",
+                  seed, v, int(f.arrived), f.min_clearance, f.plans, f.brakes, f.arrived ? "" : "; last ",
+                  f.arrived ? "" : f.last.c_str());
+      if (lp)
+        std::printf("BENCH   at the closest (t %.1f s): reference %.2f m clear, drone %.2f m off it, speed %.1f m/s "
+                    "(reference %.1f m/s)\n", f.t_min, f.ref_clearance_at_min, f.dev_at_min, f.speed_at_min,
+                    f.ref_speed_at_min);
     }
-  std::printf("BENCH %d of %d arrived\n", ok, n);
+  std::printf("BENCH spacing %.1f%s%s%s: %d of %d arrived, %d closer than 0.59 m\n", spacing, lp ? " lag" : "",
+              old ? " old" : "", g_stereo ? " stereo" : "", ok, n, near);
+  g_stereo = nullptr;
+}
+
+// With a lagging, overshooting drone (Lag): planning from the drone when it is off the reference keeps it clear of
+// the trunks; planning from the reference alone (replan_track_m 0, the held-out stack) lets it stray into them.
+TEST(LocalPlanner, LaggingDroneKeepsClearance)
+{
+  const char *only = std::getenv("CAV_ONLY_SEED");
+  Lag lag;
+  int arrived = 0, n = 0, close[2] = {0, 0};
+  for (int mode = 0; mode < 2; mode++)
+    for (double spacing : {5.0, 3.5})
+      for (unsigned seed : {1u, 2u, 3u, 4u})
+        for (double v : {4.0, 8.0})
+        {
+          if (only && seed != unsigned(std::atoi(only)))
+            continue;
+          Params P;
+          P.max_vel = v;
+          if (mode == 0)
+            P.replan_track_m = 0.0, P.replan_track_mps = 0.0;
+          LocalPlanner pl(P);
+          const auto f = fly(pl, forest(seed, spacing), Vector3d(0, 0, 2.5), Vector3d(70, 0, 2.5), 90.0, &lag);
+          // the bench monitor's line: 0.2 m from the 0.39 m vehicle radius
+          const bool near = f.min_clearance < 0.59;
+          close[mode] += near;
+          if (mode == 1)
+          {
+            n++, arrived += f.arrived;
+            EXPECT_FALSE(near) << "spacing " << spacing << " seed " << seed << " at " << v << " m/s: centre "
+                               << f.min_clearance << " m from a trunk surface";
+          }
+          std::printf("LAG %s spacing %.1f seed %u v %.0f: arrived %d, min centre clearance %.2f m\n",
+                      mode ? "from-drone" : "from-ref  ", spacing, seed, v, int(f.arrived), f.min_clearance);
+        }
+  std::printf("LAG closer than 0.59 m: from the reference %d, from the drone %d; arrived (from the drone) %d of %d\n",
+              close[0], close[1], arrived, n);
+  if (!only)
+    EXPECT_GE(arrived, n - 2);
 }
 
 TEST(VoxelMap, RaysClearAPhantomButNotATrunk)

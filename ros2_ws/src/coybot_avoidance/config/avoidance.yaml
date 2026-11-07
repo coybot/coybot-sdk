@@ -10,12 +10,16 @@ avoidance_planner:
     max_vel: 4.0              # m/s speed cap
     horizon_m: 12.0
     lead_s: 0.15
+    replan_track_m: 0.3       # drone this far off the reference (horizontal): next plan starts from odometry
+    replan_track_mps: 1.0     # or this far off in velocity
     map_res: 0.1
     inflate_m: 0.8            # keep-out from any seen surface, vehicle radius included
     hit_count: 2              # returns before an unknown voxel counts as occupied (log-odds, OctoMap's model)
     clear_rays: true          # each return also clears the voxels its ray passes through
     max_range_m: 15.0
     skip_pixel: 4             # every n-th depth pixel, returns and clearing rays
+    clear_stop_sigmas: 0.0    # off: rounds T3/T3P lost PX4 stereo successes. Clearing rays stop this many depth errors short of their return (0 = off)
+    depth_sigma_per_m2: 0.0099  # stereo depth error / depth^2, 1/m (OAK-D Lite: 0.32 px / (432.5 px x 0.075 m))
     slab_m: 1.0               # plans stay within +- this of the goal altitude
     rrt_timeout_s: 0.02
     rrt_retry_timeout_s: 0.1  # when the first route search stops short of the local goal
@@ -27,6 +31,9 @@ avoidance_planner:
     min_plan_s: 0.3
     goal_margin_m: 0.3
     corridor_margin_m: 0.15   # corridor faces moved inward (0 = off); falls back to 0 if that fails
+    corridor_margin_mid_m: 0.08 # tried between that and none, for tight gaps
+    leave_keepout_m: 0.4      # drone inside the keep-out: plan from the nearest free point this close
+    max_acc_ratio: 1.15       # reject plans over 1.15 x g tan(max_tilt) horizontal acceleration (0 = off)
     final_approach_m: 1.5
     arrive_m: 0.3
     brake_acc: 3.0            # m/s^2

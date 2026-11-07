@@ -4,7 +4,8 @@
 // Map-free local planner for multirotors: plans from a depth camera alone, no prior map.
 //
 // Each step():
-//   start     = the current reference at now + lead_s (stitched), or the odometry for the first plan;
+//   start     = the current reference at now + lead_s (stitched), or the odometry for the first plan and
+//               whenever the drone is off the reference by more than replan_track_m / replan_track_mps;
 //   local goal = horizon_m along the straight line to the goal, moved to the nearest point with goal_margin_m of
 //               free space around it if needed; when that fails after escape_after_s without a plan, horizon_m
 //               along a route to the goal searched across the whole map;
@@ -40,12 +41,23 @@ namespace coybot_avoidance
 struct Params
 {
   double max_vel = 4.0;           // m/s, speed cap
+  double slow_vel_mps = 0.0;      // when no plan passes at max_vel, try once more capped at this (0 = off)
   double horizon_m = 12.0;        // local goal distance
   double lead_s = 0.15;           // a new plan starts this far ahead on the current reference
+  // The drone is not always where the reference says (an autopilot lags and overshoots): when it is more than
+  // replan_track_m (horizontal) or replan_track_mps away from the reference now, the next plan starts from the
+  // odometry instead (position lead_s ahead at its velocity, zero acceleration). 0 = always from the reference.
+  double replan_track_m = 0.3;
+  double replan_track_mps = 1.0;
   double map_res_m = 0.1;
   double inflate_m = 0.8;         // keep-out from any seen surface (vehicle radius included)
   int hit_count = 2;              // returns before an unknown voxel counts as occupied
   bool clear_rays = true;         // each return also clears the voxels its ray passes through
+  // Clearing rays stop clear_stop_sigmas depth errors short of their return, the error of a stereo camera at depth z
+  // being depth_sigma_per_m2 z^2 (sigma_disparity / (f B); 0.32 px / 32.4 m px = 0.0099 1/m for an OAK-D Lite). Without
+  // it a trunk measured too far away clears the voxels where it really is. 0 = clear up to the return.
+  double clear_stop_sigmas = 0.0;
+  double depth_sigma_per_m2 = 0.0099;
   double max_range_m = 15.0;      // depth beyond this is ignored
   int skip_pixel = 4;             // use every n-th depth pixel in each direction (returns and clearing rays)
   double slab_m = 1.0;            // plans stay within +- slab_m of the goal altitude
@@ -63,6 +75,8 @@ struct Params
   double goal_margin_m = 0.3;     // free space required around a local goal
   double corridor_margin_m = 0.15; // corridor faces moved inward by this before GCOPTER (0 = off); retried
                                   // without it if that fails
+  double corridor_margin_mid_m = 0.08;  // tried between corridor_margin_m and none (0 = skip)
+  double leave_keepout_m = 0.4;   // start inside the keep-out: plan from the nearest free point this close (0 = off)
   double final_approach_m = 1.5;  // no replanning this close to the goal when the reference already ends there
   double arrive_m = 0.3;
   double brake_acc = 3.0;         // m/s^2
@@ -70,6 +84,7 @@ struct Params
   double brake_margin_m = 0.5;
   // GCOPTER vehicle model and weights (x500-class, 2.0 kg, no drag)
   double max_tilt_rad = 0.40;
+  double max_acc_ratio = 0.0;    // reject plans whose horizontal acceleration exceeds this x g tan(max_tilt) (0 = off)
   double max_bodyrate = 2.1;      // rad/s
   double mass_kg = 2.0;
   double thrust_min_n = 5.0;
@@ -232,6 +247,8 @@ private:
   bool roomy(const Eigen::Vector3d &q) const;
   bool plan(const Eigen::Vector3d &p, const Eigen::Vector3d &v, const Eigen::Vector3d &a, double ts, Reference &out,
             std::string &why, bool escape);
+  bool trajectory(const std::vector<Eigen::MatrixX4d> &hpolys, const Eigen::Matrix3d &ini,
+                  const Eigen::Matrix3d &fin, double ts, Reference &out, std::string &why) const;
   bool optimise(const std::vector<Eigen::MatrixX4d> &hpolys, const Eigen::Matrix3d &ini, const Eigen::Matrix3d &fin,
                 double ts, Reference &out, std::string &why) const;
   double blockedAhead(const Reference &r, double t) const;
@@ -239,6 +256,7 @@ private:
 
   Params P_;
   PlanDebug *dbg_ = nullptr;
+  mutable double vcap_ = 0.0;                  // speed cap of the current attempt (max_vel or slow_vel_mps)
   double last_ok_t_ = -INFINITY;               // last time a plan passed (or the first step)
   std::vector<Eigen::Vector3d> escape_;         // route to the goal, while escaping
   double escape_t_ = -INFINITY;

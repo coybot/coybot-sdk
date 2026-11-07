@@ -259,7 +259,7 @@ void Reference::eval(double t, Eigen::Vector3d &pp, Eigen::Vector3d &vv, Eigen::
 
 // ---------------------------------------------------------------- LocalPlanner
 
-LocalPlanner::LocalPlanner(const Params &p) : P_(p) {}
+LocalPlanner::LocalPlanner(const Params &p) : P_(p), vcap_(p.max_vel) {}
 
 void LocalPlanner::save(std::ostream &os, double now, const State &odom) const
 {
@@ -362,7 +362,18 @@ void LocalPlanner::insertDepth(const DepthView &d)
     }
   if (P_.clear_rays)
     for (const auto &e : ends)
-      map_.frameRay(d.t_world_cam, e);
+    {
+      if (P_.clear_stop_sigmas <= 0.0)
+      {
+        map_.frameRay(d.t_world_cam, e);
+        continue;
+      }
+      const Eigen::Vector3d ray = e - d.t_world_cam;
+      const double len = ray.norm();
+      const double stop = P_.clear_stop_sigmas * P_.depth_sigma_per_m2 * len * len;  // along the ray, ~ depth error
+      if (len > stop + P_.map_res_m)
+        map_.frameRay(d.t_world_cam, d.t_world_cam + ray * ((len - stop) / len));
+    }
 }
 
 double LocalPlanner::blockedAhead(const Reference &r, double t) const
@@ -393,11 +404,24 @@ StepResult LocalPlanner::step(double now, const State &odom)
   if (!std::isfinite(last_ok_t_))
     last_ok_t_ = now;
   Eigen::Vector3d p, v, a;
+  bool off_ref = !cur_.ok();
   if (cur_.ok())
+  {
     cur_.eval(ts, p, v, a);
-  else
+    Eigen::Vector3d pn, vn, an;
+    cur_.eval(now, pn, vn, an);
+    off_ref = (P_.replan_track_m > 0.0 && (pn - odom.p).head<2>().norm() > P_.replan_track_m) ||
+              (P_.replan_track_mps > 0.0 && (vn - odom.v).norm() > P_.replan_track_mps);
+  }
+  // Arrival and the final approach are judged on the reference; planning and braking start from the drone itself
+  // when it is off the reference (round T1: ArduCopter overshot to 5.4 m/s and 1-4 m off a plan that turned away
+  // from a trunk, while every new plan started from where the reference said it was).
+  const Eigen::Vector3d p_ref = p;
+  if (off_ref)
+    p = odom.p + P_.lead_s * odom.v, v = odom.v, a.setZero();
+  if (!cur_.ok())
     p = odom.p, v = odom.v, a.setZero();
-  if ((p - goal_).norm() < P_.arrive_m && cur_.ok() && ts > cur_.t0 + cur_.duration())
+  if ((p_ref - goal_).norm() < P_.arrive_m && cur_.ok() && ts > cur_.t0 + cur_.duration())
   {
     done_ = true;
     res.outcome = Outcome::Arrived;
@@ -405,7 +429,7 @@ StepResult LocalPlanner::step(double now, const State &odom)
   }
   // Final approach: the reference already ends at rest at the goal. A GCOPTER trajectory of a few tens of cm can
   // come back degenerate (0.1 s long, non-finite); keep the one we have.
-  if (cur_.ok() && (p - goal_).norm() < P_.final_approach_m && (cur_.p.back() - goal_).norm() < P_.arrive_m)
+  if (cur_.ok() && (p_ref - goal_).norm() < P_.final_approach_m && (cur_.p.back() - goal_).norm() < P_.arrive_m)
   {
     res.outcome = Outcome::Keep;
     res.detail = "final approach";
@@ -575,6 +599,23 @@ bool LocalPlanner::plan(const Eigen::Vector3d &p, const Eigen::Vector3d &v, cons
   hi = hi.cwiseMin(map_.origin() + map_.extent() - Eigen::Vector3d::Constant(res));
   Eigen::Vector3d ps = p;
   ps(2) = std::clamp(ps(2), lo(2) + 0.05, hi(2) - 0.05);
+  // A drone that has strayed into the keep-out (but not onto a surface) cannot be planned from: no route search
+  // starts there. Start the plan at the nearest free point within leave_keepout_m instead; the reference then
+  // begins up to that far from the drone, on the side away from the trunk, and the autopilot moves it out.
+  Eigen::Vector3d p0 = p;
+  if (P_.leave_keepout_m > 0.0 && map_.query(ps) == 2)
+  {
+    bool found = false;
+    for (double r = res; r <= P_.leave_keepout_m + 1e-9 && !found; r += res)
+      for (int k = 0; k < 16 && !found; k++)
+      {
+        const Eigen::Vector3d q = ps + r * Eigen::Vector3d(std::cos(k * M_PI / 8), std::sin(k * M_PI / 8), 0.0);
+        if (map_.query(q) == 0)
+          ps = q, found = true;
+      }
+    if (found)
+      p0 = Eigen::Vector3d(ps(0), ps(1), p(2));
+  }
   if (map_.query(ps) != 0)
     return why = "start inside the grown map", false;
   // OMPL counts an approximate solution as solved, so planPath can return a route that stops short of the local
@@ -629,25 +670,88 @@ bool LocalPlanner::plan(const Eigen::Vector3d &p, const Eigen::Vector3d &v, cons
   if (hpolys.empty())
     return why = "no corridor", false;
   Eigen::Matrix3d ini, fin;
-  ini << p, v, a;
+  ini << p0, v, a;
   fin << lg, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero();
+  if (trajectory(hpolys, ini, fin, ts, out, why))
+    return true;
+  // In tight gaps fast plans cut corners (they meet the map) or ask for more acceleration than the drone has, and
+  // the drone strays furthest from the plans it does get (rounds T2-T3P: in nearly every clearance stop the planner
+  // had been keeping an old reference or braking for 1-3 s). Try again at a lower speed cap before giving up.
+  if (P_.slow_vel_mps > 0.0 && P_.slow_vel_mps < P_.max_vel)
+  {
+    std::string why_s;
+    vcap_ = P_.slow_vel_mps;
+    const bool ok = trajectory(hpolys, ini, fin, ts, out, why_s);
+    vcap_ = P_.max_vel;
+    if (ok)
+      return true;
+    why += "; slow: " + why_s;
+  }
+  return false;
+}
+
+bool LocalPlanner::trajectory(const std::vector<Eigen::MatrixX4d> &hpolys, const Eigen::Matrix3d &ini,
+                              const Eigen::Matrix3d &fin, double ts, Reference &out, std::string &why) const
+{
   // FIRI keeps the corridor off voxel centres; the check rejects any sample inside a voxel, and GCOPTER's corridor
   // constraint is a penalty. Moving each face inward gives the trajectory room; without it, plans near trunks met
   // the map partway along again and again (round G2: the drone stuck). The unshrunk corridor is the fallback.
   if (P_.corridor_margin_m > 0.0)
   {
-    std::vector<Eigen::MatrixX4d> shrunk = hpolys;
-    for (auto &h : shrunk)
+    // Shrinking can make two neighbouring polytopes stop overlapping (GCOPTER's setup then fails): shrink those
+    // less, halving their margin until they overlap again (down to none), and the rest by corridor_margin_m.
+    std::vector<double> m(hpolys.size(), P_.corridor_margin_m);
+    std::vector<Eigen::MatrixX4d> shrunk;
+    const auto shrink = [&]() {
+      shrunk = hpolys;
+      for (size_t i = 0; i < shrunk.size(); i++)
+      {
+        auto &h = shrunk[i];
+        const Eigen::ArrayXd n = h.leftCols<3>().rowwise().norm();
+        h.array().colwise() /= n;
+        h.col(3).array() += m[i];  // inside: A x + b <= 0
+      }
+    };
+    shrink();
+    for (int pass = 0; pass < 6; pass++)
     {
-      const Eigen::ArrayXd n = h.leftCols<3>().rowwise().norm();
-      h.array().colwise() /= n;
-      h.col(3).array() += P_.corridor_margin_m;  // inside: A x + b <= 0
+      bool changed = false;
+      const auto ease = [&](size_t i) {
+        if (m[i] > 0.0)
+          m[i] = m[i] < 0.03 ? 0.0 : 0.5 * m[i], changed = true;
+      };
+      Eigen::Vector3d in;
+      for (size_t i = 0; i < shrunk.size(); i++)
+        if (!geo_utils::findInterior(shrunk[i], in))
+          ease(i);
+      for (size_t i = 0; i + 1 < shrunk.size(); i++)
+        if (!geo_utils::overlap(shrunk[i], shrunk[i + 1], 0.01))
+          ease(i), ease(i + 1);
+      if (!changed)
+        break;
+      shrink();
     }
     std::string why_m;
     if (record(optimise(shrunk, ini, fin, ts, out, why_m), P_.corridor_margin_m, out, why_m))
       return true;
+    // In tight gaps the shrunk corridor can be empty (setup fails) while the unshrunk one lets the plan clip the
+    // keep-out (round T1 stalls): a smaller margin in between.
+    std::string why_h;
+    if (P_.corridor_margin_mid_m > 0.0 && P_.corridor_margin_mid_m < P_.corridor_margin_m)
+    {
+      std::vector<Eigen::MatrixX4d> half = hpolys;
+      for (auto &h : half)
+      {
+        const Eigen::ArrayXd n = h.leftCols<3>().rowwise().norm();
+        h.array().colwise() /= n;
+        h.col(3).array() += P_.corridor_margin_mid_m;
+      }
+      if (record(optimise(half, ini, fin, ts, out, why_h), P_.corridor_margin_mid_m, out, why_h))
+        return true;
+      why_h = "; " + why_h + " (smaller margin)";
+    }
     if (!record(optimise(hpolys, ini, fin, ts, out, why), 0.0, out, why))
-      return why = why_m + " (with margin); " + why + " (without)", false;
+      return why = why_m + " (with margin)" + why_h + "; " + why + " (without)", false;
     return true;
   }
   return record(optimise(hpolys, ini, fin, ts, out, why), 0.0, out, why);
@@ -677,7 +781,7 @@ bool LocalPlanner::optimise(const std::vector<Eigen::MatrixX4d> &hpolys, const E
                             const Eigen::Matrix3d &fin, double ts, Reference &out, std::string &why) const
 {
   Eigen::VectorXd mag(5), pen(5), phy(6);
-  mag << P_.max_vel, P_.max_bodyrate, P_.max_tilt_rad, P_.thrust_min_n, P_.thrust_max_n;
+  mag << vcap_, P_.max_bodyrate, P_.max_tilt_rad, P_.thrust_min_n, P_.thrust_max_n;
   for (int i = 0; i < 5; i++)
     pen(i) = i < int(P_.chi.size()) ? P_.chi[i] : 1e4;
   phy << P_.mass_kg, 9.81, 0.0, 0.0, 0.0, 1e-4;
@@ -718,6 +822,11 @@ bool LocalPlanner::optimise(const std::vector<Eigen::MatrixX4d> &hpolys, const E
       return why = "plan meets the map at " + std::to_string(i * out.dt) + " s", false;
     if (out.v[i].norm() > 1.1 * P_.max_vel)
       return why = "plan over speed", false;
+    // GCOPTER's tilt limit is a penalty, so a plan can ask for more than the vehicle can do (setpoints of up to
+    // 9.7 m/s^2 were sent at a 0.40 rad limit, 4.1 m/s^2): reject those, the drone could not follow them.
+    if (P_.max_acc_ratio > 0.0 &&
+        out.a[i].head<2>().norm() > P_.max_acc_ratio * 9.81 * std::tan(P_.max_tilt_rad))
+      return why = "plan over acceleration", false;
   }
   return true;
 }

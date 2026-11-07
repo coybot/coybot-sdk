@@ -13,6 +13,7 @@
 //                             on this node's clock, points every output_dt_s with position, velocity, acceleration;
 //                             rotations are identity, the follower chooses yaw)
 //        status              (std_msgs/String, one per planning cycle: "plan", "keep: why", "brake: why", ...)
+#include <algorithm>
 #include <deque>
 #include <fstream>
 #include <memory>
@@ -42,6 +43,12 @@ public:
     p.max_vel = declare_parameter("max_vel", p.max_vel);
     p.horizon_m = declare_parameter("horizon_m", p.horizon_m);
     p.lead_s = declare_parameter("lead_s", p.lead_s);
+    p.replan_track_m = declare_parameter("replan_track_m", p.replan_track_m);
+    p.clear_stop_sigmas = declare_parameter("clear_stop_sigmas", p.clear_stop_sigmas);
+    p.depth_sigma_per_m2 = declare_parameter("depth_sigma_per_m2", p.depth_sigma_per_m2);
+    p.replan_track_mps = declare_parameter("replan_track_mps", p.replan_track_mps);
+    p.corridor_margin_mid_m = declare_parameter("corridor_margin_mid_m", p.corridor_margin_mid_m);
+    p.leave_keepout_m = declare_parameter("leave_keepout_m", p.leave_keepout_m);
     p.map_res_m = declare_parameter("map_res", p.map_res_m);
     p.inflate_m = declare_parameter("inflate_m", p.inflate_m);
     p.hit_count = int(declare_parameter("hit_count", int64_t(p.hit_count)));
@@ -65,6 +72,8 @@ public:
     p.brake_latency_s = declare_parameter("brake_latency_s", p.brake_latency_s);
     p.brake_margin_m = declare_parameter("brake_margin_m", p.brake_margin_m);
     p.max_tilt_rad = declare_parameter("max_tilt_rad", p.max_tilt_rad);
+    p.max_acc_ratio = declare_parameter("max_acc_ratio", p.max_acc_ratio);
+    p.slow_vel_mps = declare_parameter("slow_vel_mps", p.slow_vel_mps);
     p.max_bodyrate = declare_parameter("max_bodyrate", p.max_bodyrate);
     p.mass_kg = declare_parameter("mass_kg", p.mass_kg);
     p.thrust_min_n = declare_parameter("thrust_min_n", p.thrust_min_n);
@@ -88,8 +97,14 @@ public:
     tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buf_);
     traj_pub_ = create_publisher<trajectory_msgs::msg::MultiDOFJointTrajectory>("trajectory", 10);
     status_pub_ = create_publisher<std_msgs::msg::String>("status", 10);
+    // Odometry in its own callback group, behind its own lock: planning (tick) and depth insertion hold mu_ for
+    // tens of ms, and with one group the odometry queue fell up to ~1 s behind (round T1: every plan started at a
+    // stale position; depth frames without odometry within 0.05 s were dropped, so the map stopped updating).
+    odom_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    rclcpp::SubscriptionOptions odom_opts;
+    odom_opts.callback_group = odom_group_;
     odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
-        "odom", 50, [this](nav_msgs::msg::Odometry::ConstSharedPtr m) { onOdom(*m); });
+        "odom", 50, [this](nav_msgs::msg::Odometry::ConstSharedPtr m) { onOdom(*m); }, odom_opts);
     info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
         "depth/camera_info", 10, [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr m) { onInfo(*m); });
     depth_sub_ = create_subscription<sensor_msgs::msg::Image>(
@@ -105,6 +120,7 @@ private:
   struct OdomSample
   {
     double t;
+    double t_rx = 0;  // when it arrived, on this node's clock (stamps may be on another clock, e.g. simulation time)
     Eigen::Vector3d p, v;
     Eigen::Matrix3d R;
   };
@@ -119,7 +135,8 @@ private:
     const auto &q = m.pose.pose.orientation;
     s.R = Eigen::Quaterniond(q.w, q.x, q.y, q.z).normalized().toRotationMatrix();
     s.v = s.R * Eigen::Vector3d(m.twist.twist.linear.x, m.twist.twist.linear.y, m.twist.twist.linear.z);
-    std::lock_guard<std::mutex> lk(mu_);
+    s.t_rx = now().seconds();
+    std::lock_guard<std::mutex> lk(odom_mu_);
     odom_.push_back(s);
     while (odom_.size() > 400)
       odom_.pop_front();
@@ -157,6 +174,7 @@ private:
 
   bool odomAt(double t, OdomSample &out) const
   {
+    std::lock_guard<std::mutex> lk(odom_mu_);
     if (odom_.empty())
       return false;
     auto it = std::lower_bound(odom_.begin(), odom_.end(), t,
@@ -184,8 +202,14 @@ private:
     if (!have_info_ || !planner_->hasGoal())
       return;
     OdomSample s;
+    frames_++;
     if (!odomAt(stamp_s(m.header.stamp), s))
+    {
+      dropped_++;
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "depth frames without odometry within 0.05 s: %d of %d",
+                           dropped_, frames_);
       return;
+    }
     DepthView d;
     d.data = m.data.data();
     d.width = int(m.width);
@@ -208,7 +232,12 @@ private:
     }
     std::lock_guard<std::mutex> lk(mu_);
     const Eigen::Vector3d g(m.pose.position.x, m.pose.position.y, m.pose.position.z);
-    const Eigen::Vector3d start = odom_.empty() ? Eigen::Vector3d::Zero() : odom_.back().p;
+    Eigen::Vector3d start = Eigen::Vector3d::Zero();
+    {
+      std::lock_guard<std::mutex> lo(odom_mu_);
+      if (!odom_.empty())
+        start = odom_.back().p;
+    }
     planner_->setGoal(g, start);
     RCLCPP_INFO(get_logger(), "goal [%.2f %.2f %.2f] m", g(0), g(1), g(2));
   }
@@ -246,12 +275,21 @@ private:
 
   void tick()
   {
+    OdomSample last;
+    {
+      std::lock_guard<std::mutex> lo(odom_mu_);
+      if (odom_.empty())
+        return;
+      last = odom_.back();
+    }
     std::lock_guard<std::mutex> lk(mu_);
-    if (odom_.empty())
-      return;
+    // the latest odometry, carried forward at its velocity to now (at most 0.2 s); its age is logged
+    const double age = now().seconds() - last.t_rx;
     State s;
-    s.p = odom_.back().p;
-    s.v = odom_.back().v;
+    s.p = last.p + std::clamp(age, 0.0, 0.2) * last.v;
+    s.v = last.v;
+    if (age > 0.1)
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "odometry %.2f s old", age);
     const bool was_done = planner_->arrived();
     const StepResult r = planner_->step(now().seconds(), s);
     if (r.outcome == Outcome::Plan || r.outcome == Outcome::Brake)
@@ -296,6 +334,9 @@ private:
   double last_log_s_ = 0.0;
 
   std::mutex mu_;
+  mutable std::mutex odom_mu_;  // odom_ only
+  int frames_ = 0, dropped_ = 0;
+  rclcpp::CallbackGroup::SharedPtr odom_group_;
   std::unique_ptr<LocalPlanner> planner_;
   std::deque<OdomSample> odom_;
   double fx_ = 0, fy_ = 0, cx_ = 0, cy_ = 0, output_dt_ = 0.02;

@@ -20,6 +20,7 @@
 //               corridor.
 // No valid plan: keep the current reference while it is clear; if it meets the map nearer than the stopping
 // distance v^2 / (2 brake_acc) + v brake_latency_s + brake_margin_m, replace it with a straight stop at brake_acc.
+// The stop is timed from now + lead_s, or with brake_on_time from when it is ready (see Params).
 //
 // Map: voxels of map_res_m with log-odds occupancy (VoxelMap): depth returns mark voxels, rays through them clear
 // them, so noisy returns do not stay as phantom obstacles. An occupied voxel blocks a sphere of inflate_m around it.
@@ -32,6 +33,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iosfwd>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -86,6 +88,11 @@ struct Params
   // brake_choose, the stop is also tried along the kept reference and on arcs veering +-35 and +-60 deg (total
   // acceleration still brake_acc), and the one meeting the map least is flown.
   bool brake_choose = false;
+  // A stop is only built after plan() and the escape search have failed, which can take longer than lead_s; timed
+  // from now + lead_s it then reaches the vehicle after it should have begun, and the vehicle joins it part-way
+  // (round T7: 20 of 83 ArduCopter stops, p95 0.24 s late). With brake_on_time it starts no earlier than when it is
+  // ready plus 0.05 s, from where the reference is then.
+  bool brake_on_time = false;
   // GCOPTER vehicle model and weights (x500-class, 2.0 kg, no drag)
   double max_tilt_rad = 0.40;
   double max_acc_ratio = 0.0;    // reject plans whose horizontal acceleration exceeds this x g tan(max_tilt) (0 = off)
@@ -250,6 +257,8 @@ public:
   // stuck: as if no plan had passed for longer than escape_after_s (so the escape search runs).
   bool replan(double now, Reference &out, std::string &why, PlanDebug &dbg, bool stuck);
   const Params &params() const { return P_; }
+  // Seconds on a steady clock, for timing a stop from when it is ready (brake_on_time); replaceable for tests.
+  void setClock(std::function<double()> c) { clock_ = std::move(c); }
 
 private:
   bool roomy(const Eigen::Vector3d &q) const;
@@ -263,6 +272,7 @@ private:
   bool record(bool ok, double margin, const Reference &r, const std::string &why) const;
 
   Params P_;
+  std::function<double()> clock_;
   PlanDebug *dbg_ = nullptr;
   mutable double vcap_ = 0.0;                  // speed cap of the current attempt (max_vel or slow_vel_mps)
   double last_ok_t_ = -INFINITY;               // last time a plan passed (or the first step)

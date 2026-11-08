@@ -433,6 +433,61 @@ TEST(LocalPlanner, StopsWhenTheWayIsShut)
   EXPECT_LT(x_max, wall_x - P.inflate_m + P.map_res_m) << brakes << " brakes";
 }
 
+// A stop built after slow planning: timed from now + lead_s it starts before it exists; with brake_on_time it starts
+// when it is ready (+0.05 s), continuing the reference from there. The fake clock makes every step take 0.3 s; the
+// wall is too near for any plan to stop short of it, so the planner brakes.
+TEST(LocalPlanner, StopStartsWhenReady)
+{
+  for (bool on_time : {false, true})
+  {
+    Params P;
+    P.brake_on_time = on_time;
+    LocalPlanner pl(P);
+    double k = 0.0;
+    pl.setClock([&k] { const double r = k; k += 0.3; return r; });  // step start, then the stop: 0.3 s apart
+    const Vector3d start(0, 0, 2.5), goal(60, 0, 2.5);
+    pl.setGoal(goal, start);
+    State s;
+    s.p = start;
+    double now = 0.0;
+    for (; now < 20.0 && s.v.norm() <= 3.5; now += 0.1)
+    {
+      if (pl.reference().ok())
+      {
+        Vector3d a;
+        pl.reference().eval(now, s.p, s.v, a);
+      }
+      pl.step(now, s);
+    }
+    ASSERT_GT(s.v.norm(), 3.5);
+    const double wall_x = s.p(0) + 1.5 + P.inflate_m;  // too near for a planned stop at 4 m/s
+    for (double y = -20; y <= 20; y += 0.05)
+      for (double z = 1.0; z <= 4.5; z += 0.1)
+      {
+        pl.insertPoint(Vector3d(wall_x, y, z));
+        pl.insertPoint(Vector3d(wall_x, y, z));
+      }
+    int brakes = 0;
+    for (double t_end = now + 6.0; now < t_end; now += 0.1)
+    {
+      Vector3d a;
+      pl.reference().eval(now, s.p, s.v, a);
+      const Reference before = pl.reference();
+      const auto r = pl.step(now, s);
+      if (r.outcome != Outcome::Brake)
+        continue;
+      brakes++;
+      const Reference &b = pl.reference();
+      EXPECT_NEAR(b.t0, on_time ? now + 0.35 : now + P.lead_s, 1e-9);
+      Vector3d pb, vb, ab;
+      before.eval(b.t0, pb, vb, ab);
+      EXPECT_LT((b.p.front() - pb).norm(), 1e-6);  // continues the reference where the stop begins
+      EXPECT_LT((b.v.front() - vb).norm(), 1e-6);
+    }
+    EXPECT_GT(brakes, 0) << (on_time ? "on time" : "lead_s");
+  }
+}
+
 TEST(LocalPlanner, GetsOutOfADeadEnd)
 {
   // A U of trunks opening towards the start, straight across the line to the goal: the straight-line local goal

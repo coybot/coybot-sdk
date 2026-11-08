@@ -3,6 +3,7 @@
 #include "coybot_avoidance/local_planner.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <istream>
@@ -271,7 +272,12 @@ void Reference::eval(double t, Eigen::Vector3d &pp, Eigen::Vector3d &vv, Eigen::
 
 // ---------------------------------------------------------------- LocalPlanner
 
-LocalPlanner::LocalPlanner(const Params &p) : P_(p), vcap_(p.max_vel) {}
+LocalPlanner::LocalPlanner(const Params &p)
+  : P_(p),
+    clock_([] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }),
+    vcap_(p.max_vel)
+{
+}
 
 void LocalPlanner::save(std::ostream &os, double now, const State &odom) const
 {
@@ -407,6 +413,7 @@ double LocalPlanner::blockedAhead(const Reference &r, double t) const
 StepResult LocalPlanner::step(double now, const State &odom)
 {
   StepResult res;
+  const double c0 = clock_();
   if (!have_goal_ || !map_.ready() || done_)
   {
     res.outcome = done_ ? Outcome::Arrived : Outcome::Idle;
@@ -475,7 +482,17 @@ StepResult LocalPlanner::step(double now, const State &odom)
   const double s = blockedAhead(cur_, now);
   if (s < d_stop && !braking_)
   {
-    Reference b = stopReference(p, v, ts);
+    double tb = ts;
+    if (P_.brake_on_time)
+      tb = std::max(ts, now + (clock_() - c0) + 0.05);
+    if (tb > ts)
+    {
+      if (off_ref)
+        p = odom.p + (tb - now) * odom.v, v = odom.v;
+      else
+        cur_.eval(tb, p, v, a);
+    }
+    Reference b = stopReference(p, v, tb);
     cur_ = b;
     braking_ = true;
     res.outcome = Outcome::Brake;

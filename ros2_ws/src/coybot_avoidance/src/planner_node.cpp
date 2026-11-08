@@ -75,6 +75,7 @@ public:
     p.max_acc_ratio = declare_parameter("max_acc_ratio", p.max_acc_ratio);
     p.slow_vel_mps = declare_parameter("slow_vel_mps", p.slow_vel_mps);
     p.brake_choose = declare_parameter("brake_choose", p.brake_choose);
+    p.brake_on_time = declare_parameter("brake_on_time", p.brake_on_time);
     p.max_bodyrate = declare_parameter("max_bodyrate", p.max_bodyrate);
     p.mass_kg = declare_parameter("mass_kg", p.mass_kg);
     p.thrust_min_n = declare_parameter("thrust_min_n", p.thrust_min_n);

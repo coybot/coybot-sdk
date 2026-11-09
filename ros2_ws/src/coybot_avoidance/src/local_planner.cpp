@@ -318,6 +318,7 @@ bool LocalPlanner::load(std::istream &is, double &now, State &odom)
     if (!getV(is, cur_.p[i]) || !getV(is, cur_.v[i]) || !getV(is, cur_.a[i]))
       return false;
   have_goal_ = true;
+  frames_since_goal_ = 1 << 20;  // a saved problem is replayed as it was planned
   done_ = false;
   return true;
 }
@@ -354,6 +355,8 @@ void LocalPlanner::setGoal(const Eigen::Vector3d &goal, const Eigen::Vector3d &s
     hi(2) = goal(2) + P_.map_top_m;
     map_.init(lo, hi, P_.map_res_m, P_.inflate_m, P_.hit_count);
   }
+  if (!have_goal_)
+    frames_since_goal_ = 0;
   have_goal_ = true;
   done_ = false;
 }
@@ -376,6 +379,8 @@ void LocalPlanner::insertDepth(const DepthView &d)
   // and its ray clears the voxels it passes through (hits first, so a voxel hit in this frame is not also cleared).
   // A zero (invalid) pixel says nothing. Rays and returns must come from the same pixels: with rays from fewer
   // pixels than returns, noisy returns outnumber the clearing and phantoms stay (unit test NoisyWall...).
+  if (frames_since_goal_ < (1 << 20))
+    frames_since_goal_++;
   map_.beginFrame();
   thread_local std::vector<Eigen::Vector3d> ends;
   ends.clear();
@@ -442,6 +447,11 @@ StepResult LocalPlanner::step(double now, const State &odom)
   if (!have_goal_ || !map_.ready() || done_)
   {
     res.outcome = done_ ? Outcome::Arrived : Outcome::Idle;
+    return res;
+  }
+  if (!cur_.ok() && frames_since_goal_ < P_.first_plan_frames)
+  {
+    res.outcome = Outcome::Idle;  // no plan yet: wait for the map to see something
     return res;
   }
   const double ts = now + P_.lead_s;

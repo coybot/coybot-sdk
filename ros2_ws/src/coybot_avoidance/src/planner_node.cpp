@@ -47,6 +47,7 @@ public:
     p.clear_stop_sigmas = declare_parameter("clear_stop_sigmas", p.clear_stop_sigmas);
     p.depth_sigma_per_m2 = declare_parameter("depth_sigma_per_m2", p.depth_sigma_per_m2);
     p.backfill_m = declare_parameter("backfill_m", p.backfill_m);
+    p.first_plan_frames = int(declare_parameter("first_plan_frames", int64_t(p.first_plan_frames)));
     p.replan_track_mps = declare_parameter("replan_track_mps", p.replan_track_mps);
     p.corridor_margin_mid_m = declare_parameter("corridor_margin_mid_m", p.corridor_margin_mid_m);
     p.leave_keepout_m = declare_parameter("leave_keepout_m", p.leave_keepout_m);

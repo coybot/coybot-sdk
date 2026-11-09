@@ -782,3 +782,39 @@ TEST(VoxelMap, BackfillMarksTheUnseenSideUntilSeen)
   EXPECT_NE(m.query(face + 0.3 * u), 1) << "a view of the far side clears the fill";
   EXPECT_EQ(m.query(face), 1) << "the trunk itself stays";
 }
+
+// Round T11P dense_302: the first plan, made before any depth frame, ran through a trunk 5.9 m ahead.
+TEST(LocalPlanner, FirstPlanWaitsForDepth)
+{
+  const std::vector<Trunk> trunks{{5.9, 0.0, 0.21}};
+  const Vector3d start(0, 0, 2.5), goal(40, 0, 2.5);
+  const auto through = [&](const LocalPlanner &pl) {   // smallest centre distance from the plan to the trunk
+    double m = 1e9;
+    for (const auto &p : pl.reference().p)
+      m = std::min(m, std::hypot(p(0) - trunks[0].x, p(1) - trunks[0].y) - trunks[0].r);
+    return m;
+  };
+  State s;
+  s.p = start;
+  Params P;
+  {
+    LocalPlanner pl(P);                                  // as before: plans at once, blind
+    pl.setGoal(goal, start);
+    ASSERT_EQ(pl.step(0.0, s).outcome, Outcome::Plan);
+    EXPECT_LT(through(pl), 0.39) << "the test must show the blind plan hitting the trunk";
+  }
+  P.first_plan_frames = 3;
+  LocalPlanner pl(P);
+  pl.setGoal(goal, start);
+  Stereo S;
+  S.sigma_d = 0.0;                                       // perfect depth
+  for (int k = 0; k < 3; k++)
+  {
+    EXPECT_EQ(pl.step(0.05 * k, s).outcome, Outcome::Idle) << "no plan after " << k << " frames";
+    pl.setGoal(goal, start);                             // a repeated goal does not restart the count
+    senseStereo(pl, trunks, start, 0.0, S);
+  }
+  const auto r = pl.step(0.2, s);
+  ASSERT_EQ(r.outcome, Outcome::Plan) << r.detail;
+  EXPECT_GT(through(pl), 0.39) << "the first plan keeps the vehicle off the trunk";
+}

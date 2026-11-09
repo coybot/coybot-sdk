@@ -65,6 +65,10 @@ struct Params
   // this frame passed through (those were just seen free). A later view of the far side clears what is not there.
   // 0 = off.
   double backfill_m = 0.0;
+  // Depth is ignored until the first goal arrives, so a plan made at once is made on an empty map (unknown counts as
+  // free): round T11P dense_302 flew its first plan, made 58 ms after the goal, into a trunk 5.9 m ahead. The first
+  // plan waits for this many depth frames inserted after the first goal. 0 = plan at once.
+  int first_plan_frames = 0;
   double max_range_m = 15.0;      // depth beyond this is ignored
   int skip_pixel = 4;             // use every n-th depth pixel in each direction (returns and clearing rays)
   double slab_m = 1.0;            // plans stay within +- slab_m of the goal altitude
@@ -290,6 +294,7 @@ private:
   Reference cur_;
   Eigen::Vector3d goal_ = Eigen::Vector3d::Zero();
   bool have_goal_ = false, done_ = false, braking_ = false;
+  int frames_since_goal_ = 0;   // depth frames inserted since the first goal (saturates)
 };
 
 }  // namespace coybot_avoidance

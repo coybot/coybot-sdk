@@ -857,3 +857,56 @@ TEST(LocalPlanner, BrakesAtThePlanSpeedAhead)
                                  << " " << r.detail;
     }
 }
+
+// A wall of trunks across the way with two gaps: one straight ahead, open by only 0.2 m beyond the keep-out, and one
+// 3 m to the side, open by 1.2 m. The route search alone threads the narrow one (here its plans still passed, 5 of 6;
+// in the replays of stuck snapshots such plans mostly met the map); with route_room_m it takes the wide one.
+TEST(LocalPlanner, RouteWithRoomTakesTheWideGap)
+{
+  const double r = 0.2;
+  std::vector<double> ys{-1.1, 1.1, 1.4};
+  for (double y = -2.9; y >= -12.0; y -= 1.8)
+    ys.push_back(y);
+  for (double y = 4.6; y <= 12.0; y += 1.8)
+    ys.push_back(y);
+  const Vector3d start(0, 0, 2.5), goal(20, 0, 2.5);
+  int plans[2] = {0, 0}, wide[2] = {0, 0};
+  const int tries = 6;
+  for (int on = 0; on < 2; on++)
+    for (int k = 0; k < tries; k++)
+    {
+      Params P;
+      P.max_tilt_rad = 0.3, P.max_acc_ratio = 1.15;
+      P.route_room_m = on ? 0.15 : 0.0;
+      LocalPlanner pl(P);
+      pl.setGoal(goal, start);
+      for (double y : ys)
+        for (double z = 1.0; z <= 4.5; z += 0.05)
+          for (int a = 0; a < 24; a++)
+          {
+            const Vector3d q(8.0 + r * std::cos(a * M_PI / 12), y + r * std::sin(a * M_PI / 12), z);
+            pl.insertPoint(q), pl.insertPoint(q);
+          }
+      State s;
+      s.p = start;
+      const auto res = pl.step(0.0, s);
+      if (res.outcome != Outcome::Plan)
+        continue;
+      plans[on]++;
+      for (const auto &p : pl.reference().p)
+        ASSERT_EQ(pl.map().query(p), 0) << "a passed plan stays out of the keep-out";
+      Vector3d at8 = pl.reference().p.back();
+      for (const auto &p : pl.reference().p)
+        if (p(0) >= 8.0)
+        {
+          at8 = p;
+          break;
+        }
+      wide[on] += std::abs(at8(1) - 3.0) < 0.7;
+    }
+  std::printf("WIDE GAP plans without / with route_room_m: %d / %d of %d; through the wide gap %d / %d\n", plans[0],
+              plans[1], tries, wide[0], wide[1]);
+  EXPECT_GE(plans[1], tries - 1);
+  EXPECT_GE(wide[1], plans[1] - 1);
+  EXPECT_GE(plans[1], plans[0]);
+}

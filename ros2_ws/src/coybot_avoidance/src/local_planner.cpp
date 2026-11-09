@@ -183,12 +183,14 @@ int VoxelMap::crowd(const Eigen::Vector3d &p) const
   return occupied(a) ? 65535 : int(grow_[a]);
 }
 
-void VoxelMap::surface(const Eigen::Vector3d &lo, const Eigen::Vector3d &hi, std::vector<Eigen::Vector3d> &pts) const
+void VoxelMap::surface(const Eigen::Vector3d &lo, const Eigen::Vector3d &hi, std::vector<Eigen::Vector3d> &pts,
+                       int z_step) const
 {
   const Eigen::Vector3i a = idx(lo).cwiseMax(Eigen::Vector3i::Zero());
   const Eigen::Vector3i b = idx(hi).cwiseMin(n_ - Eigen::Vector3i::Ones());
   static const int nb[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
-  for (int z = a(2); z <= b(2); z += 2)
+  z_step = std::max(1, z_step);
+  for (int z = a(2); z <= b(2); z += z_step)
     for (int y = a(1); y <= b(1); y++)
       for (int x = a(0); x <= b(0); x++)
       {
@@ -209,6 +211,28 @@ void VoxelMap::surface(const Eigen::Vector3d &lo, const Eigen::Vector3d &hi, std
 
 namespace
 {
+// The map as the route search sees it with extra room: a point is free only if it and the points room_m away (8
+// directions level, and up and down) are free, except near the two ends.
+struct RoomyMap
+{
+  const VoxelMap *m;
+  double room_m;
+  Eigen::Vector3d a, b;
+  int query(const Eigen::Vector3d &p) const
+  {
+    if (const int q = m->query(p))
+      return q;
+    if ((p - a).norm() < 0.5 || (p - b).norm() < 0.5)
+      return 0;
+    for (int k = 0; k < 8; k++)
+      if (m->query(p + room_m * Eigen::Vector3d(std::cos(k * M_PI / 4), std::sin(k * M_PI / 4), 0.0)))
+        return 2;
+    if (m->query(p + Eigen::Vector3d(0, 0, room_m)) || m->query(p - Eigen::Vector3d(0, 0, room_m)))
+      return 2;
+    return 0;
+  }
+};
+
 template <class T> void put(std::ostream &os, const T &x) { os.write(reinterpret_cast<const char *>(&x), sizeof(T)); }
 template <class T> bool get(std::istream &is, T &x) { return bool(is.read(reinterpret_cast<char *>(&x), sizeof(T))); }
 void putV(std::ostream &os, const Eigen::Vector3d &v) { for (int i = 0; i < 3; i++) put(os, v(i)); }
@@ -323,14 +347,18 @@ bool LocalPlanner::load(std::istream &is, double &now, State &odom)
   return true;
 }
 
-bool LocalPlanner::replan(double now, Reference &out, std::string &why, PlanDebug &dbg, bool stuck)
+bool LocalPlanner::replan(double now, const State &odom, Reference &out, std::string &why, PlanDebug &dbg,
+                          bool stuck)
 {
   last_ok_t_ = stuck ? now - P_.escape_after_s - 1.0 : now;
   escape_.clear();
   const double ts = now + P_.lead_s;
-  Eigen::Vector3d p, v, a;
-  cur_.eval(ts, p, v, a);
+  Eigen::Vector3d p = odom.p, v = Eigen::Vector3d::Zero(), a = Eigen::Vector3d::Zero();
+  if (cur_.ok())
+    cur_.eval(ts, p, v, a);
+  const bool stats = dbg.stats;
   dbg = PlanDebug();
+  dbg.stats = stats;
   dbg_ = &dbg;
   bool ok = plan(p, v, a, ts, out, why, false);
   if (!ok && stuck)
@@ -784,7 +812,14 @@ bool LocalPlanner::plan(const Eigen::Vector3d &p, const Eigen::Vector3d &v, cons
     route.clear();
     return std::isfinite(sfc_gen::planPath<VoxelMap>(ps, lg, lo, hi, &map_, timeout, route));
   };
-  if (!search(P_.rrt_timeout_s) || !reaches())
+  bool roomy_ok = false;
+  if (P_.route_room_m > 0.0)
+  {
+    const RoomyMap rm{&map_, P_.route_room_m, ps, lg};
+    route.clear();
+    roomy_ok = std::isfinite(sfc_gen::planPath<RoomyMap>(ps, lg, lo, hi, &rm, P_.rrt_timeout_s, route)) && reaches();
+  }
+  if (!roomy_ok && (!search(P_.rrt_timeout_s) || !reaches()))
   {
     const std::vector<Eigen::Vector3d> first = route;
     if (!(P_.rrt_retry_timeout_s > 0.0 && search(P_.rrt_retry_timeout_s) && reaches()))
@@ -815,7 +850,7 @@ bool LocalPlanner::plan(const Eigen::Vector3d &p, const Eigen::Vector3d &v, cons
     }
   }
   std::vector<Eigen::Vector3d> pts;
-  map_.surface(lo - Eigen::Vector3d::Constant(1.0), hi + Eigen::Vector3d::Constant(1.0), pts);
+  map_.surface(lo - Eigen::Vector3d::Constant(1.0), hi + Eigen::Vector3d::Constant(1.0), pts, P_.firi_z_step);
   for (int sx : {-1, 1})  // FIRI needs at least one point: far corners, outside every box
     for (int sy : {-1, 1})
       pts.emplace_back(p + Eigen::Vector3d(sx * 200.0, sy * 200.0, 0.0));
@@ -823,7 +858,24 @@ bool LocalPlanner::plan(const Eigen::Vector3d &p, const Eigen::Vector3d &v, cons
   sfc_gen::convexCover(route, pts, lo, hi, 7.0, 3.0, hpolys);
   sfc_gen::shortCut(hpolys);
   if (dbg_)
+  {
     dbg_->route = route, dbg_->corridor = hpolys;
+    dbg_->firi_points = int(pts.size()), dbg_->firi_points_inside = 0, dbg_->route_blocked_m = 0.0;
+    for (size_t k = 0; dbg_->stats && k < pts.size(); k++)
+      for (const auto &h : hpolys)
+        if ((h.leftCols<3>() * pts[k] + h.col(3)).maxCoeff() < -1e-9)
+        {
+          dbg_->firi_points_inside++;
+          break;
+        }
+    for (size_t i = 1; i < route.size(); i++)
+    {
+      const double L = (route[i] - route[i - 1]).norm();
+      for (double s = 0.0; s < L; s += 0.02)
+        if (map_.query(route[i - 1] + (route[i] - route[i - 1]) * (s / L)) != 0)
+          dbg_->route_blocked_m += 0.02;
+    }
+  }
   if (hpolys.empty())
     return why = "no corridor", false;
   Eigen::Matrix3d ini, fin;
@@ -889,7 +941,7 @@ bool LocalPlanner::trajectory(const std::vector<Eigen::MatrixX4d> &hpolys, const
       shrink();
     }
     std::string why_m;
-    if (record(optimise(shrunk, ini, fin, ts, out, why_m), P_.corridor_margin_m, out, why_m))
+    if (record(optimise(shrunk, ini, fin, ts, out, why_m), P_.corridor_margin_m, shrunk, out, why_m))
       return true;
     // In tight gaps the shrunk corridor can be empty (setup fails) while the unshrunk one lets the plan clip the
     // keep-out (round T1 stalls): a smaller margin in between.
@@ -903,23 +955,25 @@ bool LocalPlanner::trajectory(const std::vector<Eigen::MatrixX4d> &hpolys, const
         h.array().colwise() /= n;
         h.col(3).array() += P_.corridor_margin_mid_m;
       }
-      if (record(optimise(half, ini, fin, ts, out, why_h), P_.corridor_margin_mid_m, out, why_h))
+      if (record(optimise(half, ini, fin, ts, out, why_h), P_.corridor_margin_mid_m, half, out, why_h))
         return true;
       why_h = "; " + why_h + " (smaller margin)";
     }
-    if (!record(optimise(hpolys, ini, fin, ts, out, why), 0.0, out, why))
+    if (!record(optimise(hpolys, ini, fin, ts, out, why), 0.0, hpolys, out, why))
       return why = why_m + " (with margin)" + why_h + "; " + why + " (without)", false;
     return true;
   }
-  return record(optimise(hpolys, ini, fin, ts, out, why), 0.0, out, why);
+  return record(optimise(hpolys, ini, fin, ts, out, why), 0.0, hpolys, out, why);
 }
 
-bool LocalPlanner::record(bool ok, double margin, const Reference &r, const std::string &why) const
+bool LocalPlanner::record(bool ok, double margin, const std::vector<Eigen::MatrixX4d> &polys, const Reference &r,
+                          const std::string &why) const
 {
   if (dbg_)
   {
     PlanDebug::Attempt at;
     at.margin = margin;
+    at.corridor = polys;
     at.why = ok ? "" : why;
     if (ok || why.rfind("optimiser", 0) != 0)  // a failed setup or optimisation leaves r stale
       at.ref = r;
@@ -944,7 +998,7 @@ bool LocalPlanner::optimise(const std::vector<Eigen::MatrixX4d> &hpolys, const E
   phy << P_.mass_kg, 9.81, 0.0, 0.0, 0.0, 1e-4;
   gcopter::GCOPTER_PolytopeSFC opt;
   Trajectory<5> traj;
-  if (!opt.setup(P_.weight_t, ini, fin, hpolys, INFINITY, P_.smoothing_eps, P_.integral_intervs, mag, pen, phy))
+  if (!opt.setup(P_.weight_t, ini, fin, hpolys, P_.piece_m > 0.0 ? P_.piece_m : INFINITY, P_.smoothing_eps, P_.integral_intervs, mag, pen, phy))
     return why = "optimiser setup", false;
   if (!std::isfinite(opt.optimize(traj, P_.rel_cost_tol)) || traj.getPieceNum() < 1)
     return why = "optimiser", false;

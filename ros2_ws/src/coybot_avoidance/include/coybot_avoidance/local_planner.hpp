@@ -75,6 +75,11 @@ struct Params
   double rrt_timeout_s = 0.02;
   double rrt_retry_timeout_s = 0.1;  // second route search when the first does not reach the local goal
   bool partial_route_goal = true;    // if neither does, aim for the end of the partial route (if roomy)
+  // The route search can thread gaps only just wider than the keep-out, where no corridor with a margin fits and every
+  // trajectory meets the map (replays of the stuck snapshots: plans on a corridor face, within half a voxel of the
+  // keep-out). With route_room_m > 0 the first search also needs this much more room around each route point
+  // (sideways and up/down, not within 0.5 m of start and local goal); if it finds nothing, the searches run as before.
+  double route_room_m = 0.0;
   // Escape from dead ends: after escape_after_s without a new plan, when the usual plan fails, try once more with a
   // local goal along a route to the goal itself searched across the whole map (escape_timeout_s); that route is
   // reused for escape_hold_s while it stays clear.
@@ -118,6 +123,11 @@ struct Params
   std::vector<double> chi{1e4, 1e4, 1e4, 1e4, 1e5};
   double smoothing_eps = 1e-2;
   int integral_intervs = 16;
+  // FIRI is given the grown region's boundary on every firi_z_step-th 0.1 m layer. With 2 (as before) its corridors
+  // can lean into the keep-out between those layers: replays of the stuck snapshots found plans inside their own
+  // corridor meeting the map there. 1 gives it every layer (about twice the points).
+  int firi_z_step = 2;
+  double piece_m = 0.0;            // GCOPTER piece length: 0 = one piece per polytope (as upstream's example)
   double rel_cost_tol = 1e-5;
   double map_margin_xy_m = 15.0;  // map extent beyond the start-goal box
   double map_top_m = 2.5;         // map extends from z = 0 to goal altitude + this
@@ -152,8 +162,10 @@ public:
   int query(const Eigen::Vector3d &p) const;
   // Occupied voxels within inflate_m of p (a proximity measure); 65535 when p is occupied or outside the map.
   int crowd(const Eigen::Vector3d &p) const;
-  // Boundary voxels of the grown region inside a box (the points FIRI keeps corridors away from), every other z.
-  void surface(const Eigen::Vector3d &lo, const Eigen::Vector3d &hi, std::vector<Eigen::Vector3d> &pts) const;
+  // Boundary voxels of the grown region inside a box (the points FIRI keeps corridors away from), every z_step-th z
+  // layer from the box's bottom.
+  void surface(const Eigen::Vector3d &lo, const Eigen::Vector3d &hi, std::vector<Eigen::Vector3d> &pts,
+               int z_step = 2) const;
   const Eigen::Vector3d &origin() const { return o_; }
   // Binary snapshot of the grid (for offline replay of a planning problem).
   void save(std::ostream &os) const;
@@ -230,12 +242,16 @@ struct PlanDebug
   Eigen::Vector3d start = Eigen::Vector3d::Zero(), local_goal = Eigen::Vector3d::Zero();
   std::vector<Eigen::Vector3d> route, escape;    // escape: the route to the goal, when escaping
   std::vector<Eigen::MatrixX4d> corridor;          // as FIRI built it (before any margin)
+  bool stats = true;                               // compute the two counts below (slow; off when timing)
+  int firi_points = 0, firi_points_inside = 0;     // points FIRI was given, and how many its corridor contains
+  double route_blocked_m = 0.0;                    // length of the route (as straight segments) in the grown map
   struct Attempt
   {
     double margin = 0.0;
     std::string why;                               // empty when it passed
     Reference ref;
     int bad_sample = -1;                           // index into ref.p where it met the map, if it did
+    std::vector<Eigen::MatrixX4d> corridor;          // the polytopes this attempt was given (after its margin)
   };
   std::vector<Attempt> attempts;
 };
@@ -270,8 +286,9 @@ public:
   // the snapshot's start state without changing anything, filling dbg.
   void save(std::ostream &os, double now, const State &odom) const;
   bool load(std::istream &is, double &now, State &odom);
-  // stuck: as if no plan had passed for longer than escape_after_s (so the escape search runs).
-  bool replan(double now, Reference &out, std::string &why, PlanDebug &dbg, bool stuck);
+  // stuck: as if no plan had passed for longer than escape_after_s (so the escape search runs). With no reference
+  // (a snapshot taken before the first plan) it plans from odom at rest.
+  bool replan(double now, const State &odom, Reference &out, std::string &why, PlanDebug &dbg, bool stuck);
   const Params &params() const { return P_; }
   // Seconds on a steady clock, for timing a stop from when it is ready (brake_on_time); replaceable for tests.
   void setClock(std::function<double()> c) { clock_ = std::move(c); }
@@ -286,7 +303,8 @@ private:
                 double ts, Reference &out, std::string &why) const;
   // Path length from time t along r to where it meets the map (INFINITY: never); vmax: its top speed until then.
   double blockedAhead(const Reference &r, double t, double *vmax = nullptr) const;
-  bool record(bool ok, double margin, const Reference &r, const std::string &why) const;
+  bool record(bool ok, double margin, const std::vector<Eigen::MatrixX4d> &polys, const Reference &r,
+              const std::string &why) const;
 
   Params P_;
   std::function<double()> clock_;

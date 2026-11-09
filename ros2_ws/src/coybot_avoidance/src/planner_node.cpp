@@ -61,6 +61,7 @@ public:
     p.rrt_timeout_s = declare_parameter("rrt_timeout_s", p.rrt_timeout_s);
     p.rrt_retry_timeout_s = declare_parameter("rrt_retry_timeout_s", p.rrt_retry_timeout_s);
     p.partial_route_goal = declare_parameter("partial_route_goal", p.partial_route_goal);
+    p.route_room_m = declare_parameter("route_room_m", p.route_room_m);
     p.escape_after_s = declare_parameter("escape_after_s", p.escape_after_s);
     p.escape_timeout_s = declare_parameter("escape_timeout_s", p.escape_timeout_s);
     p.escape_hold_s = declare_parameter("escape_hold_s", p.escape_hold_s);
@@ -88,6 +89,8 @@ public:
     p.smoothing_eps = declare_parameter("smoothing_eps", p.smoothing_eps);
     p.integral_intervs = int(declare_parameter("integral_intervs", int64_t(p.integral_intervs)));
     p.rel_cost_tol = declare_parameter("rel_cost_tol", p.rel_cost_tol);
+    p.piece_m = declare_parameter("piece_m", p.piece_m);
+    p.firi_z_step = int(declare_parameter("firi_z_step", int64_t(p.firi_z_step)));
     p.map_margin_xy_m = declare_parameter("map_margin_xy_m", p.map_margin_xy_m);
     p.map_top_m = declare_parameter("map_top_m", p.map_top_m);
     world_frame_ = declare_parameter("world_frame", std::string("odom"));

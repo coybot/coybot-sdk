@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -594,6 +595,7 @@ TEST(Bench, DenseForests)
           else if (k == "max_acc_ratio") P.max_acc_ratio = x;
           else if (k == "slow_vel_mps") P.slow_vel_mps = x;
           else if (k == "brake_choose") P.brake_choose = x != 0.0;
+          else if (k == "brake_plan_speed") P.brake_plan_speed = x != 0.0;
           else if (k == "inflate_m") P.inflate_m = x;
           else if (k == "replan_track_m") P.replan_track_m = x;
           else if (k == "replan_track_mps") P.replan_track_mps = x;
@@ -817,4 +819,41 @@ TEST(LocalPlanner, FirstPlanWaitsForDepth)
   const auto r = pl.step(0.2, s);
   ASSERT_EQ(r.outcome, Outcome::Plan) << r.detail;
   EXPECT_GT(through(pl), 0.39) << "the first plan keeps the vehicle off the trunk";
+}
+
+// A drone still at rest behind a blind plan that accelerates straight at a wall (round T11P dense_302): with no plan
+// passing, the stopping distance at the drone's speed (0.5 m) keeps the plan; at the plan's speed before the wall
+// (about 3.6 m/s, 3.7 m) it brakes. A wall farther than that is kept either way. Planning is switched off in the
+// replay (zero search time) so only the stop rule is tested.
+TEST(LocalPlanner, BrakesAtThePlanSpeedAhead)
+{
+  const Vector3d start(0, 0, 2.5), goal(40, 0, 2.5);
+  State s;
+  s.p = start;
+  for (double wall_x : {4.0, 14.0})
+    for (bool on : {false, true})
+    {
+      Params P;
+      LocalPlanner a(P);
+      a.setGoal(goal, start);
+      ASSERT_EQ(a.step(0.0, s).outcome, Outcome::Plan);
+      for (double y = -20; y <= 20; y += 0.05)
+        for (double z = 1.0; z <= 4.5; z += 0.1)
+        {
+          a.insertPoint(Vector3d(wall_x, y, z));
+          a.insertPoint(Vector3d(wall_x, y, z));
+        }
+      std::stringstream ss;
+      a.save(ss, 0.6, s);
+      P.rrt_timeout_s = 0.0, P.rrt_retry_timeout_s = 0.0, P.escape_timeout_s = 0.0;
+      P.brake_plan_speed = on;
+      LocalPlanner b(P);
+      double now = 0.0;
+      State o;
+      ASSERT_TRUE(b.load(ss, now, o));
+      const auto r = b.step(now, o);
+      const Outcome want = on && wall_x < 10.0 ? Outcome::Brake : Outcome::Keep;
+      EXPECT_EQ(r.outcome, want) << "wall at " << wall_x << " m, brake_plan_speed " << on << ": " << to_string(r.outcome)
+                                 << " " << r.detail;
+    }
 }

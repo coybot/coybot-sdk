@@ -424,18 +424,25 @@ void LocalPlanner::insertDepth(const DepthView &d)
     }
 }
 
-double LocalPlanner::blockedAhead(const Reference &r, double t) const
+double LocalPlanner::blockedAhead(const Reference &r, double t, double *vmax) const
 {
   Eigen::Vector3d p, v, a, prev;
   r.eval(t, prev, v, a);
-  double s = 0.0;
+  double s = 0.0, vm = 0.0;
+  if (vmax)
+    *vmax = 0.0;
   for (double tt = t; tt <= r.t0 + r.duration(); tt += P_.check_dt_s)
   {
     r.eval(tt, p, v, a);
     s += (p - prev).norm();
     prev = p;
+    vm = std::max(vm, v.norm());
     if (map_.query(p) != 0)
+    {
+      if (vmax)
+        *vmax = vm;
       return s;
+    }
   }
   return INFINITY;
 }
@@ -512,9 +519,10 @@ StepResult LocalPlanner::step(double now, const State &odom)
     return res;
   }
   // No new plan: keep the reference while it is clear; stop when it is blocked within stopping distance.
-  const double sp = odom.v.norm();
+  double v_ahead = 0.0;
+  const double s = blockedAhead(cur_, now, &v_ahead);
+  const double sp = P_.brake_plan_speed ? std::max(odom.v.norm(), v_ahead) : odom.v.norm();
   const double d_stop = sp * sp / (2 * P_.brake_acc) + sp * P_.brake_latency_s + P_.brake_margin_m;
-  const double s = blockedAhead(cur_, now);
   if (s < d_stop && !braking_)
   {
     double tb = ts;

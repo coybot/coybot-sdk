@@ -102,6 +102,11 @@ struct Params
   // (round T7: 20 of 83 ArduCopter stops, p95 0.24 s late). With brake_on_time it starts no earlier than when it is
   // ready plus 0.05 s, from where the reference is then.
   bool brake_on_time = false;
+  // The stopping distance uses the drone's speed. With brake_plan_speed it uses the faster of that and the kept
+  // reference's top speed before it meets the map, so a drone lagging its reference (ArduCopter, about 0.6 s at the
+  // start) stops while slow instead of only once it has caught up with a reference already known to be blocked
+  // (round T11P dense_302: a late swerve came at 3.4 m/s and could not be followed).
+  bool brake_plan_speed = false;
   // GCOPTER vehicle model and weights (x500-class, 2.0 kg, no drag)
   double max_tilt_rad = 0.40;
   double max_acc_ratio = 0.0;    // reject plans whose horizontal acceleration exceeds this x g tan(max_tilt) (0 = off)
@@ -279,7 +284,8 @@ private:
                   const Eigen::Matrix3d &fin, double ts, Reference &out, std::string &why) const;
   bool optimise(const std::vector<Eigen::MatrixX4d> &hpolys, const Eigen::Matrix3d &ini, const Eigen::Matrix3d &fin,
                 double ts, Reference &out, std::string &why) const;
-  double blockedAhead(const Reference &r, double t) const;
+  // Path length from time t along r to where it meets the map (INFINITY: never); vmax: its top speed until then.
+  double blockedAhead(const Reference &r, double t, double *vmax = nullptr) const;
   bool record(bool ok, double margin, const Reference &r, const std::string &why) const;
 
   Params P_;

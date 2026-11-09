@@ -106,6 +106,20 @@ void VoxelMap::frameHit(const Eigen::Vector3d &p)
   update(id, hit_q_);
 }
 
+void VoxelMap::frameFill(const Eigen::Vector3d &p)
+{
+  if (!ready() || !p.allFinite())
+    return;
+  const Eigen::Vector3i id = idx(p);
+  if (!in(id))
+    return;
+  const size_t a = at(id);
+  if (seen_[a] == frame_)
+    return;
+  seen_[a] = frame_;
+  update(id, hit_q_);
+}
+
 void VoxelMap::frameRay(const Eigen::Vector3d &from, const Eigen::Vector3d &to)
 {
   if (!ready() || !from.allFinite() || !to.allFinite())
@@ -391,6 +405,17 @@ void LocalPlanner::insertDepth(const DepthView &d)
       const double stop = P_.clear_stop_sigmas * P_.depth_sigma_per_m2 * len * len;  // along the ray, ~ depth error
       if (len > stop + P_.map_res_m)
         map_.frameRay(d.t_world_cam, d.t_world_cam + ray * ((len - stop) / len));
+    }
+  if (P_.backfill_m > 0.0)
+    for (const auto &e : ends)
+    {
+      const Eigen::Vector3d u = (e - d.t_world_cam).normalized();
+      for (double s = P_.map_res_m; s <= P_.backfill_m + 1e-9; s += P_.map_res_m)
+      {
+        const Eigen::Vector3d q = e + s * u;
+        if (q(2) >= z_lo && q(2) <= z_hi)
+          map_.frameFill(q);
+      }
     }
 }
 

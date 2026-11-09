@@ -19,6 +19,7 @@ avoidance_planner:
     max_range_m: 15.0
     skip_pixel: 4             # every n-th depth pixel, returns and clearing rays
     clear_stop_sigmas: 0.0    # off: rounds T3/T3P lost PX4 stereo successes. Clearing rays stop this many depth errors short of their return (0 = off)
+    backfill_m: 0.0           # each return also marks this far behind it along its ray, unless seen free this frame (0 = off)
     depth_sigma_per_m2: 0.0099  # stereo depth error / depth^2, 1/m (OAK-D Lite: 0.32 px / (432.5 px x 0.075 m))
     slab_m: 1.0               # plans stay within +- this of the goal altitude
     rrt_timeout_s: 0.02

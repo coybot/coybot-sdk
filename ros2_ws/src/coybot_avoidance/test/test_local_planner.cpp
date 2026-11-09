@@ -599,6 +599,7 @@ TEST(Bench, DenseForests)
           else if (k == "replan_track_mps") P.replan_track_mps = x;
           else if (k == "leave_keepout_m") P.leave_keepout_m = x;
           else if (k == "clear_stop_sigmas") P.clear_stop_sigmas = x;
+          else if (k == "backfill_m") P.backfill_m = x;
           else ADD_FAILURE() << "CAV_P: unknown " << k;
           pos = c == std::string::npos ? str.size() : c + 1;
         }
@@ -688,10 +689,11 @@ namespace
 // rays if clear, from every skip-th pixel).
 // Returns the share of voxels blocked in front of the wall, 1.5 m .. wall_m - 1.5 m ahead, in the altitude slab.
 double phantomShare(bool clear, double wall_m, double sigma_m, int frames, int W = 160, int H = 120,
-                    double *ms_per_frame = nullptr, int skip = 2)
+                    double *ms_per_frame = nullptr, int skip = 2, double backfill = 0.0)
 {
   Params P;
   P.clear_rays = clear;
+  P.backfill_m = backfill;
   P.skip_pixel = skip;
   LocalPlanner pl(P);
   pl.setGoal(Vector3d(30, 0, 2.5), Vector3d(0, 0, 2.5));
@@ -744,4 +746,39 @@ TEST(VoxelMap, NoisyWallLeavesNoPhantomsWithClearing)
   EXPECT_LT(share4, 0.01);
   EXPECT_GT(without, 0.05) << "the test must produce phantoms when nothing clears them";
   EXPECT_LT(with, 0.01);
+  const double filled = phantomShare(true, 8.0, 0.5, 30, 160, 120, nullptr, 2, 0.3);
+  std::printf("with back-fill 0.3 m: %.1f %%\n", 100 * filled);
+  EXPECT_LT(filled, 0.01) << "back-fill marks behind returns, never in front";
+}
+
+TEST(VoxelMap, BackfillMarksTheUnseenSideUntilSeen)
+{
+  coybot_avoidance::VoxelMap m;
+  m.init(Vector3d(0, -5, 0), Vector3d(25, 5, 5), 0.1, 0.8, 2);
+  const Vector3d cam(0.5, 0.05, 2.55), face(10.05, 0.05, 2.55), u(1, 0, 0);
+  const Vector3d beside(10.25, 0.65, 2.55);           // a voxel behind the face line, but in the open beside it
+  for (int f = 0; f < 3; f++)                          // the near face seen from the west, filled 0.3 m behind
+  {
+    m.beginFrame();
+    m.frameHit(face);
+    m.frameRay(cam, face);
+    m.frameRay(cam, cam + 1.1 * (beside - cam));       // another ray of the same frame passes through `beside`
+    for (double s = 0.1; s <= 0.3 + 1e-9; s += 0.1)
+    {
+      m.frameFill(face + s * u);
+      m.frameFill(beside);                             // seen free this frame: must not be filled
+    }
+  }
+  EXPECT_EQ(m.query(face + 0.3 * u), 1) << "the hidden side is occupied";
+  EXPECT_EQ(m.query(face + 1.0 * u), 2) << "with its keep-out on the far side";
+  EXPECT_NE(m.query(beside), 1) << "a voxel a ray of the same frame saw free is not filled";
+  const Vector3d far_cam(20.5, 0.05, 2.55), back(10.05, 0.05, 2.55);  // a thin trunk: its back is the same voxel
+  for (int f = 0; f < 8; f++)                          // seen from the east, the filled voxels are cleared
+  {
+    m.beginFrame();
+    m.frameHit(back);
+    m.frameRay(far_cam, back);
+  }
+  EXPECT_NE(m.query(face + 0.3 * u), 1) << "a view of the far side clears the fill";
+  EXPECT_EQ(m.query(face), 1) << "the trunk itself stays";
 }

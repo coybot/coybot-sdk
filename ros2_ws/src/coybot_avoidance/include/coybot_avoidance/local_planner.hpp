@@ -60,6 +60,11 @@ struct Params
   // it a trunk measured too far away clears the voxels where it really is. 0 = clear up to the return.
   double clear_stop_sigmas = 0.0;
   double depth_sigma_per_m2 = 0.0099;
+  // A camera sees only the near face of a trunk: the far side counts as free until another view shows it. After the
+  // clearing rays, each return also hits the voxels up to backfill_m behind it along its ray, except voxels any ray of
+  // this frame passed through (those were just seen free). A later view of the far side clears what is not there.
+  // 0 = off.
+  double backfill_m = 0.0;
   double max_range_m = 15.0;      // depth beyond this is ignored
   int skip_pixel = 4;             // use every n-th depth pixel in each direction (returns and clearing rays)
   double slab_m = 1.0;            // plans stay within +- slab_m of the goal altitude
@@ -132,6 +137,8 @@ public:
   void beginFrame();
   void frameHit(const Eigen::Vector3d &p);
   void frameRay(const Eigen::Vector3d &from, const Eigen::Vector3d &to);
+  // A hit on a voxel this frame has not touched (neither hit nor cleared); call after the frame's rays.
+  void frameFill(const Eigen::Vector3d &p);
   // 0 = free (sfc_gen::planPath's convention); outside the map counts as blocked.
   int query(const Eigen::Vector3d &p) const;
   // Occupied voxels within inflate_m of p (a proximity measure); 65535 when p is occupied or outside the map.

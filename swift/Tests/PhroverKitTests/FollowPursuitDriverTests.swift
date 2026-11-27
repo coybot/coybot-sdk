@@ -423,6 +423,44 @@ final class FollowPursuitDriverTests: XCTestCase {
         XCTAssertTrue(f.events.contains("depth_stability_preserved"))
     }
 
+    func testCautionFrameWithoutProbeBudgetPreservesApprovedRefreshCaptures() async {
+        let f = Fixture()
+        let person = Vec2(3 * cos(0.2), 3 * sin(0.2))
+        f.planProvider = { _, goal in .init(path: [goal], planningMode: .reactiveDepth) }
+        f.targetSample = { .init(frameID: .init(generation: 1, sequence: f.sequence), timestamp: f.time,
+            position: person, velocity: .zero, standOff: 1.5, minimumDistance: 1.25,
+            centersContinuously: true) }
+        var lateFrames = 0
+        f.depthProvider = { command in
+            guard !f.commands.isEmpty else { return f.observation(age: 0.01) }
+            let late = f.stops == 0 || f.sequence % 2 == 0
+            if late { lateFrames += 1 }
+            f.time += 0.012
+            let curved = abs(command.left - command.right) > 1e-9
+            return .init(state: curved ? .caution : .clear, clearance: 1, supportCount: 3,
+                sampleAge: late ? 0.215 : 0.08, requiredStoppingDistance: 0.15,
+                motionClass: .classify(command), speedLimit: curved ? 0.1 : nil)
+        }
+        f.onSend = { command in
+            if f.commands.count == 2 {
+                XCTAssertEqual(command.left, command.right, accuracy: 1e-9)
+                f.position = person
+            }
+        }
+        let result = await f.driver.run()
+        XCTAssertEqual(result, .arrived)
+        XCTAssertEqual(f.stops, 1)
+        XCTAssertEqual(f.commands.count, 2)
+        XCTAssertGreaterThan(lateFrames, 2)
+        XCTAssertTrue(f.events.contains("depth_stability_preserved"))
+        XCTAssertFalse(f.events.contains("depth_wait_started"))
+        let stopIndex = f.records.firstIndex { $0.0 == "depth_refresh_stop_confirmed" } ?? f.records.endIndex
+        let refreshResults = f.records[stopIndex...].filter { $0.0 == "early_warning_candidate" }.map { $0.1["result"] }
+        let firstApproval = refreshResults.firstIndex(of: .string("approved")) ?? refreshResults.endIndex
+        XCTAssertFalse(refreshResults[firstApproval...].contains(.string("blocked")),
+            "An approved early-warning shape must be assessed first on later frames")
+    }
+
     func testDistantOpeningKeepsCruiseUntilNearAdjustmentZone() async {
         let f = Fixture()
         let person = Vec2(3, 0)

@@ -307,6 +307,7 @@ final class FollowPursuitDriver {
         var stoppedAcknowledgement: Date?
         var avoidanceSide: DepthObstacleSide?
         var avoidanceUntil = -Double.infinity
+        var earlyWarningPreference: (index: Int, until: Double)?
         var passagePreference: DepthPassageGuidance?
         var passageSlowUntil = -Double.infinity
         var steeringResponse = FollowSteeringResponse()
@@ -911,7 +912,7 @@ final class FollowPursuitDriver {
                     let cost = max(0.001, depthEvaluationCost)
                     let margin = max(Self.minimumFreshnessMargin, maximumAdmissionDuration + 0.01, cost + 0.01)
                     guard depthExpiry - environment.uptime() > cost + margin else {
-                        admissionBudgetOnly = original.state == .clear && depthExpiry > environment.uptime()
+                        admissionBudgetOnly = depthExpiry > environment.uptime()
                         return .depthUnavailable(.staleRawDepth)
                     }
                     let began = environment.uptime()
@@ -979,7 +980,7 @@ final class FollowPursuitDriver {
                     let projectedMargin = max(Self.minimumFreshnessMargin,
                         maximumAdmissionDuration + 0.01, probeCost + 0.01)
                     guard depthExpiry - environment.uptime() > probeCost + projectedMargin else {
-                        admissionBudgetOnly = original.state == .clear && depthExpiry > environment.uptime()
+                        admissionBudgetOnly = depthExpiry > environment.uptime()
                         environment.emit("obstacle_arc_depth_wait", [
                             "reason": .string("insufficient_probe_budget"),
                             "remaining_s": .number(depthExpiry - environment.uptime()),
@@ -1084,8 +1085,15 @@ final class FollowPursuitDriver {
                             WheelCommand(left: peak * 0.85, right: peak),
                             WheelCommand(left: peak, right: peak * 0.85)
                         ]
+                        let preferredIndex = earlyWarningPreference.flatMap {
+                            environment.uptime() < $0.until && candidates.indices.contains($0.index) ? $0.index : nil
+                        }
+                        let ordered = preferredIndex.map { preferred in
+                            [preferred] + candidates.indices.filter { $0 != preferred }
+                        } ?? Array(candidates.indices)
                         var selection = ArcSelection.blocked
-                        for candidate in candidates {
+                        for index in ordered {
+                            let candidate = candidates[index]
                             selection = selectForwardArc(awayFrom: observation,
                                 side: candidate.left > candidate.right ? .left : .right, alternative: candidate)
                             environment.emit("early_warning_candidate", [
@@ -1098,6 +1106,9 @@ final class FollowPursuitDriver {
                                     }
                                 }())])
                             if case .blocked = selection { continue }
+                            if case .approved = selection {
+                                earlyWarningPreference = (index, environment.uptime() + 0.5)
+                            }
                             break
                         }
                         switch selection {

@@ -319,6 +319,7 @@ enum DepthSafetyEvaluator {
             result.passageRightColumns = passage?.rightColumns
             result.passageObservedDistance = passage?.guidance?.lookAhead
             result.passageBoundaryProfile = passage?.boundaryProfile
+            result.flankPoints = passage?.flankPoints ?? []
             result.passageRequiredWidth = passage?.requiredWidth
             result.hazardContactProfile = hazardContactProfile
             result.hazardSweepProfile = hazardSweepProfile

@@ -37,6 +37,27 @@ final class DepthSafetyEvaluatorTests: XCTestCase {
         }
     }
 
+    func testSingleFlankReportsBodyRelativeGapForProximitySteering() throws {
+        for (index, side) in [(-9, DepthObstacleSide.left), (8, .right)] {
+            var cells = Set<DepthSafetyCell>()
+            for z in 17...30 {
+                for y in 2...8 { cells.insert(.init(lateralIndex: index, heightIndex: y, forwardIndex: z)) }
+            }
+            let scene = DepthSafetySnapshot(timestamp: 10, cells: cells, cellResolution: 0.04,
+                validSampleRatio: 1, geometry: .init(length: 0.30, width: 0.25,
+                    minimumCollisionHeight: 0.04, maximumCollisionHeight: 0.50, lateralSafetyMargin: 0),
+                projection: nil, failureReason: nil)
+            let assessment = DepthPassageGuidance.assess(scene)
+            XCTAssertNil(assessment.guidance)
+            let point = try XCTUnwrap(assessment.flankPoints.first)
+            XCTAssertEqual(assessment.flankPoints.count, 1)
+            XCTAssertEqual(point.side, side)
+            XCTAssertEqual(point.gap, 0.32 - 0.125, accuracy: 1e-9)
+            XCTAssertEqual(point.forward, 0.70, accuracy: 1e-9)
+            XCTAssertEqual(FollowObstacleSteering.assess(assessment.flankPoints)?.side, side)
+        }
+    }
+
     func testStaggeredPassageBoundariesBeyondOriginalHorizon() {
         for offset in [-15, 0, 15] {
         var cells = Set<DepthSafetyCell>()

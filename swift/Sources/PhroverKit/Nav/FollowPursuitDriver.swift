@@ -308,6 +308,14 @@ final class FollowPursuitDriver {
         var avoidanceSide: DepthObstacleSide?
         var avoidanceUntil = -Double.infinity
         var earlyWarningPreference: (index: Int, until: Double)?
+        var obstacleSteering: (steering: FollowObstacleSteering, at: Double)?
+        var obstacleFeedback = FollowObstacleTurnFeedback()
+        var lastSteeringDiagnostic = -Double.infinity
+        func currentObstacleSteering() -> FollowObstacleSteering? {
+            guard let obstacleSteering,
+                  environment.uptime() - obstacleSteering.at <= FollowObstacleSteering.retention else { return nil }
+            return obstacleSteering.steering
+        }
         var passagePreference: DepthPassageGuidance?
         var passageSlowUntil = -Double.infinity
         var steeringResponse = FollowSteeringResponse()
@@ -955,7 +963,10 @@ final class FollowPursuitDriver {
                 let centersTowardTarget = (side == .right && bearing > 0) || (side == .left && bearing < 0)
                 let centering = targetSample?.centersContinuously == true && centersTowardTarget
                     ? min(1, max(0, (abs(bearing) - .pi / 18) / (.pi / 9))) : 0
-                let ratio = 0.65 - 0.5 * centering
+                let proximityRatio = currentObstacleSteering().flatMap {
+                    $0.side == side ? $0.innerRatio(boost: obstacleFeedback.boost) : nil
+                } ?? FollowObstacleSteering.gentlestRatio
+                let ratio = min(0.65 - 0.5 * centering, proximityRatio)
                 return side == .right
                     ? WheelCommand(left: peak * ratio, right: peak)
                     : WheelCommand(left: peak, right: peak * ratio)
@@ -1054,11 +1065,35 @@ final class FollowPursuitDriver {
                 // a depth evaluation on pursuit before repeating it for this arc.
                 safeCommand = candidate
             }
+            let steeringBeforeProbe = currentObstacleSteering()
+            let measuredAwayYawRate = obstacleFeedback.observe(steering: steeringBeforeProbe,
+                yaw: currentPose.yaw, at: environment.uptime())
+            if route.planningMode == .reactiveDepth, !holdingTurn, !preferringPassage, let steeringBeforeProbe {
+                let shaped = steeringBeforeProbe.enforce(safeCommand, boost: obstacleFeedback.boost)
+                if shaped != safeCommand || environment.uptime() - lastSteeringDiagnostic >= 0.25 {
+                    lastSteeringDiagnostic = environment.uptime()
+                    environment.emit("obstacle_steering", [
+                        "obstacle_side": .string(steeringBeforeProbe.side.rawValue),
+                        "urgency": .number(steeringBeforeProbe.urgency),
+                        "boost": .number(obstacleFeedback.boost),
+                        "measured_away_yaw_rate": measuredAwayYawRate.map { .number($0) } ?? .null,
+                        "requested_left": .number(safeCommand.left), "requested_right": .number(safeCommand.right),
+                        "command_left": .number(shaped.left), "command_right": .number(shaped.right)])
+                }
+                safeCommand = shaped
+            }
             do {
                 let readStarted = environment.uptime()
                 let observation = environment.depth(safeCommand)
                 depthEvaluationCost = environment.uptime() - readStarted
                 depthExpiry = readStarted + DepthSafetyEvaluator.maximumRawDepthAge - observation.sampleAge
+                if observation.passage != nil {
+                    obstacleSteering = nil
+                } else if route.planningMode == .reactiveDepth, observation.sampleAge.isFinite,
+                   observation.sampleAge <= DepthSafetyEvaluator.maximumRawDepthAge,
+                   let steering = FollowObstacleSteering.assess(observation.flankPoints) {
+                    obstacleSteering = (steering, environment.uptime())
+                }
                 // Missing boundaries retain direction only within the original
                 // bounded window. This is a candidate, never cached clearance.
                 if observation.passage != nil { passageSlowUntil = environment.uptime() + 1.5 }
@@ -1079,12 +1114,17 @@ final class FollowPursuitDriver {
                         let peak = min(0.12, targetSpeed.maximumWheelSpeed, observation.speedLimit ?? 0.12)
                         guard peak.isFinite, peak > 0 else { return .failed(.obstacle) }
                         let scale = peak / max(safeCommand.left, safeCommand.right)
-                        let candidates = [
+                        let proposed = [
                             WheelCommand(left: safeCommand.left * scale, right: safeCommand.right * scale),
                             WheelCommand(left: peak, right: peak),
                             WheelCommand(left: peak * 0.85, right: peak),
                             WheelCommand(left: peak, right: peak * 0.85)
                         ]
+                        let flankSteering = currentObstacleSteering()
+                        let candidates = proposed.reduce(into: [WheelCommand]()) { result, command in
+                            let shaped = flankSteering?.enforce(command, boost: obstacleFeedback.boost) ?? command
+                            if !result.contains(shaped) { result.append(shaped) }
+                        }
                         let preferredIndex = earlyWarningPreference.flatMap {
                             environment.uptime() < $0.until && candidates.indices.contains($0.index) ? $0.index : nil
                         }

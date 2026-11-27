@@ -423,6 +423,63 @@ final class FollowPursuitDriverTests: XCTestCase {
         XCTAssertTrue(f.events.contains("depth_stability_preserved"))
     }
 
+    func testConvergingFlankIsAvoidedEarlyWithProportionalSteeringOnWeakMotors() async {
+        for weakTurn in [1.5, 0.6] {
+        let f = Fixture()
+        let person = Vec2(5, 0)
+        let wall = stride(from: 0.6, through: 2.4, by: 0.05).map { x in Vec2(x, 0.35 - (x - 0.6) / 6) }
+        let bodyHalf = 0.1
+        f.planProvider = { _, goal in .init(path: [goal], planningMode: .reactiveDepth) }
+        f.targetSample = { .init(frameID: .init(generation: 1, sequence: f.sequence), timestamp: f.time,
+            position: person, velocity: .zero, standOff: 1.5, minimumDistance: 1.25,
+            centersContinuously: true) }
+        var minimumGap = Double.infinity
+        var lastSend: Double?
+        func relative(_ point: Vec2) -> (forward: Double, right: Double) {
+            let dx = point.x - f.position.x, dy = point.y - f.position.y
+            return (dx * cos(f.yaw) + dy * sin(f.yaw), dx * sin(f.yaw) - dy * cos(f.yaw))
+        }
+        f.depthProvider = { command in
+            let points = wall.map(relative)
+            let flank = points.compactMap { point -> DepthFlankPoint? in
+                guard point.right < -0.06 || point.right > 0.06 else { return nil }
+                return .init(side: point.right < 0 ? .left : .right,
+                    gap: max(0, abs(point.right) - bodyHalf), forward: point.forward)
+            }
+            let blocking = points.contains { $0.forward >= 0 && $0.forward <= 0.25 && abs($0.right) < bodyHalf }
+            let nearLeft = flank.contains { $0.side == .left && $0.gap < 0.12 && $0.forward < 0.8 }
+            var observation = DepthSafetyObservation(state: blocking ? .stop : .clear, clearance: 1, supportCount: 3,
+                sampleAge: 0.03, requiredStoppingDistance: 0.15, motionClass: .classify(command), speedLimit: nil,
+                obstacleSide: nearLeft ? .left : nil)
+            observation.flankPoints = flank
+            return observation
+        }
+        f.onSend = { command in
+            defer { lastSend = f.time }
+            guard let previous = lastSend else { return }
+            let dt = min(0.1, max(0, f.time - previous))
+            let speed = (command.left + command.right)
+            f.yaw += (command.right - command.left) * weakTurn * dt
+            f.position = Vec2(f.position.x + speed * cos(f.yaw) * dt, f.position.y + speed * sin(f.yaw) * dt)
+            f.sequence += 1
+            for point in wall.map(relative) where point.forward > -0.15 && point.forward < 0.15 {
+                minimumGap = min(minimumGap, abs(point.right) - bodyHalf)
+            }
+        }
+        let result = await f.driver.run()
+        XCTAssertEqual(result, .arrived, "turn gain \(weakTurn)")
+        XCTAssertGreaterThan(minimumGap, 0.2, "turn gain \(weakTurn)")
+        let steering = f.records.filter { $0.0 == "obstacle_steering" }
+        XCTAssertFalse(steering.isEmpty)
+        let firstUrgency: Double? = steering.first.flatMap { if case .number(let value) = $0.1["urgency"] { value } else { nil } }
+        XCTAssertLessThan(firstUrgency ?? 1, 0.6, "steering must begin before the flank is close")
+        if weakTurn < 1 {
+            XCTAssertTrue(steering.contains { if case .number(let boost) = $0.1["boost"] { boost > 0 } else { false } },
+                "weak measured turning must strengthen the escape")
+        }
+        }
+    }
+
     func testCautionFrameWithoutProbeBudgetPreservesApprovedRefreshCaptures() async {
         let f = Fixture()
         let person = Vec2(3 * cos(0.2), 3 * sin(0.2))

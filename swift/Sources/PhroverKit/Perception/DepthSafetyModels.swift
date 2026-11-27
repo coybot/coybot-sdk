@@ -214,6 +214,7 @@ struct DepthSafetyObservation: Equatable, Sendable {
     var passageRightColumns: Int?
     var passageObservedDistance: Double?
     var passageBoundaryProfile: String?
+    var flankPoints: [DepthFlankPoint] = []
     var passageRequiredWidth: Double?
     /// Bounded rejection evidence: x:y:z:contact-travel:live/remembered.
     var hazardContactProfile: String?

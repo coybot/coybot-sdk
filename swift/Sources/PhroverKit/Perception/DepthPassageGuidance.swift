@@ -60,6 +60,7 @@ struct DepthPassageGuidance: Equatable, Sendable {
         var rightColumns: Int = 0
         var boundaryProfile = ""
         var requiredWidth: Double?
+        var flankPoints: [DepthFlankPoint] = []
     }
 
     static func assess(_ snapshot: DepthSafetySnapshot) -> Assessment {
@@ -107,9 +108,17 @@ struct DepthPassageGuidance: Equatable, Sendable {
             String(format: "%.3f:%.3f", (Double($0) + 0.5) * resolution, supported[$0]!)
         }.joined(separator: ",")
         let requiredWidth = bodyRight - bodyLeft + 2 * (snapshot.geometry.lateralSafetyMargin + 0.15)
+        let flankPoints: [DepthFlankPoint] = supported.compactMap { index, forward in
+            let left = Double(index) * resolution, right = Double(index + 1) * resolution
+            if right <= bodyLeft { return .init(side: .left, gap: bodyLeft - right, forward: forward) }
+            if left >= bodyRight { return .init(side: .right, gap: left - bodyRight, forward: forward) }
+            let center = (left + right) / 2
+            guard abs(center) >= 0.06 else { return nil }
+            return .init(side: center < 0 ? .left : .right, gap: 0, forward: forward)
+        }
         func rejected(_ reason: String) -> Assessment {
             .init(guidance: nil, reason: reason, leftColumns: lefts.count, rightColumns: rights.count,
-                boundaryProfile: profile, requiredWidth: requiredWidth)
+                boundaryProfile: profile, requiredWidth: requiredWidth, flankPoints: flankPoints)
         }
         let ordered = supported.keys.sorted()
         guard ordered.count >= 2 else {
@@ -137,6 +146,6 @@ struct DepthPassageGuidance: Equatable, Sendable {
         }
         return .init(guidance: guidance, reason: "supported",
             leftColumns: lefts.count, rightColumns: rights.count,
-            boundaryProfile: profile, requiredWidth: requiredWidth)
+            boundaryProfile: profile, requiredWidth: requiredWidth, flankPoints: flankPoints)
     }
 }
